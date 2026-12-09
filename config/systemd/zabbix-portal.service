@@ -1,0 +1,26 @@
+[Unit]
+Description=Zabbix 业务服务可视化运维看板 (Service Radar)
+After=network-online.target mysql.service zabbix-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 安装前把 @PROJECT_DIR@ 和 @VENV@ 替换为实际路径，例如：
+#   sed -e 's#@PROJECT_DIR@#/opt/zabbix-service-radar#g' \
+#       -e 's#@VENV@#/opt/zabbix-portal-venv#g' \
+#       config/systemd/zabbix-portal.service > /etc/systemd/system/zabbix-portal.service
+WorkingDirectory=@PROJECT_DIR@
+Environment=PORTAL_SCHEDULER=1
+Environment=PORTAL_HOST=127.0.0.1
+Environment=PORTAL_PORT=8080
+EnvironmentFile=/etc/zabbix-portal.env
+Environment=PORTAL_DB=/var/lib/zabbix-portal/portal.db
+Environment=ZABBIX_URL=http://localhost/zabbix/api_jsonrpc.php
+ExecStart=@VENV@/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
