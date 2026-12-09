@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+# Service Radar 单目录一体化运维管理命令
+# 所有路径自动相对于当前安装根目录定位，不依赖任何写死的绝对路径。
+# - 支持从 /usr/local/bin/service-radar 软链接或全局 PATH 任意位置调用
+# - 若当前目录已通过 install.sh --systemd 注册为 systemd 服务，start/stop/restart/status/logs 自动联动 systemctl 与 journalctl
+# - 支持 service-radar update（在线一键更新 / 本地 200KB 补丁包更新，内置预检、热备与失败自动回滚）及 rollback
+set -euo pipefail
+
+# 解析软链接（支持从 /usr/local/bin/service-radar 或 PATH 中任意位置调用）
+_SRC="${BASH_SOURCE[0]}"
+while [ -L "${_SRC}" ]; do
+  _DIR="$(cd -P "$(dirname "${_SRC}")" && pwd)"
+  _SRC="$(readlink "${_SRC}")"
+  [[ "${_SRC}" != /* ]] && _SRC="${_DIR}/${_SRC}"
+done
+BIN_DIR="$(cd -P "$(dirname "${_SRC}")" && pwd)"
+APP_HOME="$(cd -P "${BIN_DIR}/.." && pwd)"
+APP_DIR="${APP_HOME}/app"
+CONF_FILE="${APP_HOME}/conf/portal.env"
+DATA_DIR="${APP_HOME}/data"
+LOG_DIR="${APP_HOME}/logs"
+PID_FILE="${DATA_DIR}/service-radar.pid"
+LOG_FILE="${LOG_DIR}/service-radar.log"
+SERVICE_NAME="${SERVICE_NAME:-service-radar}"
+UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+DEFAULT_UPDATE_REPO="https://github.com/han123123-cpu/zabbix-service-radar"
+
+find_python() {
+  if [ -x "${APP_HOME}/runtime/bin/python3" ]; then
+    echo "${APP_HOME}/runtime/bin/python3"
+  elif [ -x "${APP_HOME}/venv/bin/python3" ]; then
+    echo "${APP_HOME}/venv/bin/python3"
+  elif command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    echo "错误：未找到可用的 python3 运行时（缺少 ${APP_HOME}/runtime/bin/python3）" >&2
+    exit 1
+  fi
+}
+
+load_env() {
+  mkdir -p "${DATA_DIR}" "${LOG_DIR}"
+  if [ -f "${CONF_FILE}" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${CONF_FILE}"
+    set +a
+  fi
+  export PORTAL_DATA_DIR="${PORTAL_DATA_DIR:-${DATA_DIR}}"
+  export PORTAL_DB="${PORTAL_DB:-${PORTAL_DATA_DIR}/portal.db}"
+  export PORTAL_HOST="${PORTAL_HOST:-127.0.0.1}"
+  export PORTAL_PORT="${PORTAL_PORT:-8080}"
+  export PORTAL_SCHEDULER="${PORTAL_SCHEDULER:-1}"
+  export PYTHONUNBUFFERED=1
+  export PYTHONDONTWRITEBYTECODE=1
+}
+
+# 仅当 systemd 存在、服务单元存在且 ExecStart 指向当前安装目录时，才视为由 systemd 托管
+is_systemd_managed() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [ -f "${UNIT_FILE}" ] || return 1
+  grep -Fq "${APP_HOME}/bin/service-radar" "${UNIT_FILE}" 2>/dev/null || return 1
+  return 0
+}
+
+is_systemd_active() {
+  is_systemd_managed && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null
+}
+
+systemd_main_pid() {
+  systemctl show -p MainPID --value "${SERVICE_NAME}" 2>/dev/null || echo "0"
+}
+
+require_root_for_systemd() {
+  local action="$1"
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "提示：当前目录由 systemd 托管，请使用 root/sudo 执行：sudo systemctl ${action} ${SERVICE_NAME}" >&2
+    exit 1
+  fi
+}
+
+is_pid_running() {
+  if [ -f "${PID_FILE}" ]; then
+    local pid
+    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+is_any_running() {
+  is_systemd_active || is_pid_running
+}
+
+wait_health() {
+  local py="$1"
+  local host="${PORTAL_HOST}"
+  if [ "${host}" = "0.0.0.0" ] || [ "${host}" = "::" ] || [ -z "${host}" ]; then
+    host="127.0.0.1"
+  fi
+  local url="http://${host}:${PORTAL_PORT}/api/health"
+  for _ in $(seq 1 30); do
+    if "${py}" -c "import sys, urllib.request; r=urllib.request.urlopen(sys.argv[1], timeout=1.5); sys.exit(0 if r.status==200 else 1)" "${url}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+cmd_foreground() {
+  load_env
+  local py
+  py="$(find_python)"
+  cd "${APP_DIR}"
+  exec "${py}" -m uvicorn backend.main:app --host "${PORTAL_HOST}" --port "${PORTAL_PORT}"
+}
+
+cmd_start() {
+  if is_systemd_managed; then
+    if is_systemd_active; then
+      echo "Service Radar 已在运行（systemd · PID $(systemd_main_pid)）"
+      return 0
+    fi
+    require_root_for_systemd "start"
+    systemctl start "${SERVICE_NAME}"
+    cmd_status
+    return 0
+  fi
+
+  if is_pid_running; then
+    echo "Service Radar 已在运行（PID $(cat "${PID_FILE}")）"
+    return 0
+  fi
+  load_env
+  local py
+  py="$(find_python)"
+  cd "${APP_DIR}"
+  nohup "${py}" -m uvicorn backend.main:app \
+    --host "${PORTAL_HOST}" --port "${PORTAL_PORT}" \
+    >> "${LOG_FILE}" 2>&1 &
+  local pid=$!
+  echo "${pid}" > "${PID_FILE}"
+  sleep 1
+  if kill -0 "${pid}" 2>/dev/null; then
+    echo "Service Radar 已启动（PID ${pid}）"
+    echo "  访问地址: http://${PORTAL_HOST}:${PORTAL_PORT}"
+    echo "  配置文件: ${CONF_FILE}"
+    echo "  数据文件: ${PORTAL_DB}"
+    echo "  日志文件: ${LOG_FILE}"
+  else
+    rm -f "${PID_FILE}"
+    echo "启动失败，最近日志：" >&2
+    tail -n 30 "${LOG_FILE}" >&2 || true
+    exit 1
+  fi
+}
+
+cmd_stop() {
+  local stopped=0
+  if is_systemd_active; then
+    require_root_for_systemd "stop"
+    systemctl stop "${SERVICE_NAME}"
+    echo "Service Radar 已停止（systemd）"
+    stopped=1
+  fi
+
+  if is_pid_running; then
+    local pid
+    pid="$(cat "${PID_FILE}")"
+    kill -INT "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if ! kill -0 "${pid}" 2>/dev/null; then
+        rm -f "${PID_FILE}"
+        echo "Service Radar 已停止"
+        return 0
+      fi
+      sleep 0.5
+    done
+    kill -TERM "${pid}" 2>/dev/null || true
+    sleep 1
+    rm -f "${PID_FILE}"
+    echo "Service Radar 已强制停止"
+    return 0
+  fi
+
+  rm -f "${PID_FILE}"
+  if [ "${stopped}" = "0" ]; then
+    echo "Service Radar 未运行"
+  fi
+}
+
+cmd_restart() {
+  if is_systemd_managed; then
+    require_root_for_systemd "restart"
+    if is_pid_running; then
+      cmd_stop
+    fi
+    systemctl restart "${SERVICE_NAME}"
+    cmd_status
+    return 0
+  fi
+  cmd_stop
+  cmd_start
+}
+
+cmd_status() {
+  load_env
+  if is_systemd_active; then
+    echo "运行中（systemd · PID $(systemd_main_pid)） · http://${PORTAL_HOST}:${PORTAL_PORT}"
+    echo "根目录: ${APP_HOME}"
+    echo "数据库: ${PORTAL_DB}"
+    return 0
+  fi
+  if is_pid_running; then
+    echo "运行中（PID $(cat "${PID_FILE}")） · http://${PORTAL_HOST}:${PORTAL_PORT}"
+    echo "根目录: ${APP_HOME}"
+    echo "数据库: ${PORTAL_DB}"
+    return 0
+  fi
+  if is_systemd_managed; then
+    echo "未运行（systemd · ${SERVICE_NAME}.service · 根目录: ${APP_HOME}）"
+  else
+    echo "未运行（根目录: ${APP_HOME}）"
+  fi
+  return 3
+}
+
+cmd_logs() {
+  if is_systemd_managed && command -v journalctl >/dev/null 2>&1; then
+    if is_systemd_active || [ ! -f "${LOG_FILE}" ]; then
+      exec journalctl -u "${SERVICE_NAME}" -n 80 -f
+    fi
+  fi
+  if [ ! -f "${LOG_FILE}" ]; then
+    echo "日志文件尚不存在：${LOG_FILE}"
+    return 0
+  fi
+  tail -n 80 -f "${LOG_FILE}"
+}
+
+cmd_backup() {
+  load_env
+  if [ ! -f "${PORTAL_DB}" ]; then
+    echo "数据库文件尚不存在：${PORTAL_DB}" >&2
+    exit 1
+  fi
+  local py ts dst
+  py="$(find_python)"
+  ts="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${APP_HOME}/backups"
+  dst="${APP_HOME}/backups/portal-${ts}.db"
+  "${py}" -c "import sqlite3, sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" "${PORTAL_DB}" "${dst}"
+  echo "热备份完成：${dst}"
+}
+
+cmd_check() {
+  load_env
+  local py
+  py="$(find_python)"
+  echo "根目录   : ${APP_HOME}"
+  echo "运行时   : ${py} ($("${py}" --version 2>&1))"
+  echo "配置文件 : ${CONF_FILE} $([ -f "${CONF_FILE}" ] && echo '[存在]' || echo '[缺失]')"
+  echo "数据文件 : ${PORTAL_DB}"
+  cd "${APP_DIR}"
+  "${py}" -c "import fastapi, uvicorn, sqlite3, backend.main; print('依赖导入 : OK (FastAPI', fastapi.__version__, '/ Uvicorn', uvicorn.__version__, ')')"
+}
+
+cmd_version() {
+  local ver="unknown"
+  [ -f "${APP_HOME}/VERSION" ] && ver="$(tr -d '\r\n' < "${APP_HOME}/VERSION")"
+  echo "Service Radar ${ver}"
+}
+
+_restore_snapshot() {
+  local snap="$1"
+  if [ ! -d "${snap}/app/backend" ]; then
+    echo "错误：无效的回滚快照（缺少 app/backend）：${snap}" >&2
+    return 1
+  fi
+  rm -rf "${APP_HOME}/.app.restore"
+  cp -a "${snap}/app" "${APP_HOME}/.app.restore"
+  rm -rf "${APP_HOME}/.app.failed"
+  [ -d "${APP_DIR}" ] && mv "${APP_DIR}" "${APP_HOME}/.app.failed"
+  mv "${APP_HOME}/.app.restore" "${APP_DIR}"
+  rm -rf "${APP_HOME}/.app.failed"
+  if [ -f "${snap}/bin/service-radar" ]; then
+    install -m 755 "${snap}/bin/service-radar" "${APP_HOME}/bin/service-radar"
+  fi
+  [ -f "${snap}/VERSION" ] && cp -a "${snap}/VERSION" "${APP_HOME}/VERSION"
+}
+
+_download_archive() {
+  local url="$1"
+  local dst="$2"
+  local token="${3:-}"
+  local py="$4"
+  if command -v curl >/dev/null 2>&1; then
+    local -a args=(-fL --retry 3 --connect-timeout 15 -o "${dst}")
+    if [ -n "${token}" ]; then
+      args+=(-H "Authorization: Bearer ${token}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+    fi
+    curl "${args[@]}" "${url}"
+  elif command -v wget >/dev/null 2>&1; then
+    if [ -n "${token}" ]; then
+      wget -qO "${dst}" --header="Authorization: Bearer ${token}" --header="Accept: application/vnd.github+json" "${url}"
+    else
+      wget -qO "${dst}" "${url}"
+    fi
+  else
+    UPDATE_DL_TOKEN="${token}" "${py}" -c '
+import os, sys, urllib.request
+req = urllib.request.Request(sys.argv[1])
+tok = os.environ.get("UPDATE_DL_TOKEN", "")
+if tok:
+    req.add_header("Authorization", f"Bearer {tok}")
+    req.add_header("Accept", "application/vnd.github+json")
+with urllib.request.urlopen(req, timeout=30) as r, open(sys.argv[2], "wb") as f:
+    f.write(r.read())
+' "${url}" "${dst}"
+  fi
+}
+
+cmd_update() {
+  load_env
+  local source_arg=""
+  local ref="${UPDATE_REF:-main}"
+  local repo="${UPDATE_REPO:-${DEFAULT_UPDATE_REPO}}"
+  local update_url="${UPDATE_URL:-}"
+  local update_token="${UPDATE_TOKEN:-}"
+  local no_restart=0
+
+  for arg in "$@"; do
+    case "${arg}" in
+      --ref=*|--branch=*) ref="${arg#*=}" ;;
+      --repo=*)           repo="${arg#*=}" ;;
+      --url=*)            update_url="${arg#*=}" ;;
+      --token=*)          update_token="${arg#*=}" ;;
+      --no-restart)       no_restart=1 ;;
+      -h|--help)
+        cat <<EOF
+用法: service-radar update [本地包路径或URL] [选项]
+
+示例:
+  service-radar update                                  # 自动按 UPDATE_URL 或 GitHub 仓库一键热更新
+  service-radar update /tmp/service-radar-app-v1.0.0.tar.gz   # 使用离线 160KB 纯代码补丁包更新（跨架构通用）
+  service-radar update https://内网地址/service-radar-app.tar.gz # 从内网 HTTP 服务器拉取补丁包
+  service-radar update --ref=main                       # 指定 Git 分支或 Tag
+
+私有仓库 / 内网更新源配置（写入 ${CONF_FILE} 后直接执行 service-radar update 即可）：
+  UPDATE_TOKEN=github_pat_xxx                           # GitHub 私有仓库只读令牌（Contents: Read-only）
+  UPDATE_URL=http://内网地址/service-radar-app-latest.tar.gz   # 可选：固定内网 HTTP 更新包地址（优先于 GitHub）
+  UPDATE_REF=main                                       # 可选：指定分支或 Tag（默认 main）
+
+说明:
+  - 仅热更新 app/（backend+frontend）与 bin/service-radar，绝不覆盖 conf/portal.env、data/portal.db 与 runtime/。
+  - 更新前自动热备数据库、预检新代码可正常导入、保存回滚快照；重启健康检查失败时自动回滚到上一版本。
+EOF
+        return 0
+        ;;
+      *)
+        if [ -z "${source_arg}" ]; then
+          source_arg="${arg}"
+        else
+          echo "未知参数: ${arg}（使用 service-radar update --help 查看用法）" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+
+  if is_systemd_managed && [ "${no_restart}" = "0" ]; then
+    require_root_for_systemd "restart"
+  fi
+
+  local py
+  py="$(find_python)"
+  local tmp_dir="/tmp/service-radar-update-$$"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+  mkdir -p "${tmp_dir}/extract"
+
+  local archive="${tmp_dir}/bundle.tar.gz"
+  if [ -n "${source_arg}" ] && [[ "${source_arg}" != http://* && "${source_arg}" != https://* ]]; then
+    if [ ! -f "${source_arg}" ]; then
+      echo "错误：更新包不存在：${source_arg}" >&2
+      exit 1
+    fi
+    echo "==> [1/5] 读取本地更新包（${source_arg}）"
+    cp -a "${source_arg}" "${archive}"
+  else
+    local dl_url=""
+    local dl_label=""
+    if [ -n "${source_arg}" ]; then
+      dl_url="${source_arg}"
+      dl_label="${source_arg}"
+    elif [ -n "${update_url}" ]; then
+      dl_url="${update_url}"
+      dl_label="${update_url}"
+    elif [ -n "${update_token}" ]; then
+      # GitHub 私有仓库通过官方 API tarball 端点 + Bearer 令牌拉取
+      local repo_slug
+      repo_slug="$(echo "${repo%/}" | sed -E 's#^https?://github\.com/##; s#\.git$##')"
+      dl_url="https://api.github.com/repos/${repo_slug}/tarball/${ref}"
+      dl_label="GitHub 私有仓库 ${repo_slug}@${ref}（已启用 UPDATE_TOKEN）"
+    else
+      dl_url="${repo%/}/archive/refs/heads/${ref}.tar.gz"
+      dl_label="${dl_url}"
+    fi
+    echo "==> [1/5] 在线拉取最新代码包（${dl_label}）"
+    if ! _download_archive "${dl_url}" "${archive}" "${update_token}" "${py}"; then
+      echo "" >&2
+      echo "拉取更新包失败。" >&2
+      if [ -z "${update_token}" ] && [ -z "${update_url}" ] && [ -z "${source_arg}" ]; then
+        echo "提示：若 GitHub 仓库为私有仓库（返回 404），请任选以下一种方式：" >&2
+        echo "  1) 在 ${CONF_FILE} 中配置 UPDATE_TOKEN=<GitHub只读令牌> 后重试 service-radar update" >&2
+        echo "  2) 在 ${CONF_FILE} 中配置 UPDATE_URL=http://<内网地址>/service-radar-app-v1.0.0.tar.gz" >&2
+        echo "  3) 直接使用离线补丁包：service-radar update /tmp/service-radar-app-v1.0.0.tar.gz" >&2
+      fi
+      exit 1
+    fi
+  fi
+
+  echo "==> [2/5] 解压并预检新版本代码完整性"
+  tar -xzf "${archive}" -C "${tmp_dir}/extract"
+
+  # 自动识别 3 种目录布局：1) 完整包 <root>/app/backend  2) 补丁包/GitHub源码 <root>/backend  3) 顶层直接 backend
+  local src_app=""
+  local src_root=""
+  local found_main
+  found_main="$(find "${tmp_dir}/extract" -maxdepth 3 -path "*/backend/main.py" | head -n 1 || true)"
+  if [ -z "${found_main}" ]; then
+    echo "错误：更新包结构无效（未找到 backend/main.py），已中止，现网未改动。" >&2
+    exit 1
+  fi
+  src_app="$(cd "$(dirname "${found_main}")/.." && pwd)"
+  if [ "$(basename "${src_app}")" = "app" ]; then
+    src_root="$(cd "${src_app}/.." && pwd)"
+  else
+    src_root="${src_app}"
+  fi
+  if [ ! -f "${src_app}/frontend/index.html" ]; then
+    echo "错误：更新包缺少 frontend/index.html，已中止，现网未改动。" >&2
+    exit 1
+  fi
+
+  # 准备干净的待切换 app 目录，并切换工作目录逐文件编译 + 导入预检（避免误命中调用者当前目录）
+  mkdir -p "${tmp_dir}/new_app"
+  cp -a "${src_app}/backend" "${tmp_dir}/new_app/backend"
+  cp -a "${src_app}/frontend" "${tmp_dir}/new_app/frontend"
+  find "${tmp_dir}/new_app" -type d -name "__pycache__" -prune -exec rm -rf {} +
+  find "${tmp_dir}/new_app" -type f -name "*.pyc" -delete
+
+  if ! (cd "${tmp_dir}/new_app" && PYTHONPATH="${tmp_dir}/new_app" "${py}" -c '
+import compileall, sys
+if not compileall.compile_dir("backend", quiet=1, force=True):
+    sys.exit(1)
+import backend.config, backend.main
+print("    预检通过: Service Radar", backend.config.APP_VERSION)
+'); then
+    echo "错误：新版本代码预检失败，已中止更新，现网未改动。" >&2
+    exit 1
+  fi
+  find "${tmp_dir}/new_app" -type d -name "__pycache__" -prune -exec rm -rf {} +
+
+  echo "==> [3/5] 自动备份数据库与当前版本回滚快照"
+  local ts
+  ts="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${APP_HOME}/backups"
+  if [ -f "${PORTAL_DB}" ]; then
+    local db_bak="${APP_HOME}/backups/portal-pre-update-${ts}.db"
+    "${py}" -c "import sqlite3, sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" "${PORTAL_DB}" "${db_bak}"
+    echo "    数据库已热备: ${db_bak}"
+  fi
+  local snap_dir="${APP_HOME}/backups/rollback-${ts}"
+  mkdir -p "${snap_dir}/bin"
+  [ -d "${APP_DIR}" ] && cp -a "${APP_DIR}" "${snap_dir}/app"
+  [ -f "${APP_HOME}/bin/service-radar" ] && cp -a "${APP_HOME}/bin/service-radar" "${snap_dir}/bin/service-radar"
+  [ -f "${APP_HOME}/VERSION" ] && cp -a "${APP_HOME}/VERSION" "${snap_dir}/VERSION"
+  echo "    回滚快照已保存: ${snap_dir}"
+
+  # 仅保留最近 5 份回滚快照，避免长期占用磁盘
+  local old_snaps
+  old_snaps="$(ls -1dt "${APP_HOME}/backups"/rollback-* 2>/dev/null | tail -n +6 || true)"
+  if [ -n "${old_snaps}" ]; then
+    # shellcheck disable=SC2086
+    rm -rf ${old_snaps}
+  fi
+
+  echo "==> [4/5] 原子替换程序代码（保留 conf/、data/、runtime/）"
+  local was_running=0
+  if is_any_running; then
+    was_running=1
+  fi
+
+  rm -rf "${APP_HOME}/.app.new" "${APP_HOME}/.app.old"
+  cp -a "${tmp_dir}/new_app" "${APP_HOME}/.app.new"
+  [ -d "${APP_DIR}" ] && mv "${APP_DIR}" "${APP_HOME}/.app.old"
+  mv "${APP_HOME}/.app.new" "${APP_DIR}"
+  rm -rf "${APP_HOME}/.app.old"
+
+  local new_ctl=""
+  if [ -f "${src_root}/deploy/service-radar" ]; then
+    new_ctl="${src_root}/deploy/service-radar"
+  elif [ -f "${src_root}/bin/service-radar" ]; then
+    new_ctl="${src_root}/bin/service-radar"
+  fi
+  if [ -n "${new_ctl}" ]; then
+    sed 's/\r$//' "${new_ctl}" > "${tmp_dir}/service-radar.clean"
+    install -m 755 "${tmp_dir}/service-radar.clean" "${APP_HOME}/bin/service-radar"
+  fi
+  if [ -f "${src_root}/VERSION" ]; then
+    tr -d '\r' < "${src_root}/VERSION" > "${APP_HOME}/VERSION"
+  fi
+  [ -f "${src_root}/README.md" ] && cp -a "${src_root}/README.md" "${APP_HOME}/README.md"
+
+  echo "==> [5/5] 平滑重启并校验服务健康状态"
+  if [ "${no_restart}" = "1" ] || [ "${was_running}" = "0" ]; then
+    echo "代码已更新完成（当前服务未运行或指定了 --no-restart，未自动重启）。"
+    return 0
+  fi
+
+  local restart_ok=1
+  if is_systemd_managed; then
+    if ! systemctl restart "${SERVICE_NAME}"; then
+      restart_ok=0
+    fi
+  else
+    if ! (cmd_stop && cmd_start); then
+      restart_ok=0
+    fi
+  fi
+
+  if [ "${restart_ok}" = "1" ] && wait_health "${py}"; then
+    echo "热更新成功！当前版本：$(cmd_version)"
+    cmd_status || true
+    return 0
+  fi
+
+  echo "警告：新版本启动失败或健康检查未通过，正在自动回滚到更新前版本..." >&2
+  _restore_snapshot "${snap_dir}"
+  if is_systemd_managed; then
+    systemctl restart "${SERVICE_NAME}" || true
+  else
+    cmd_stop || true
+    cmd_start || true
+  fi
+  echo "已自动回滚至 ${snap_dir}，请使用 service-radar logs 排查新版本日志。" >&2
+  exit 1
+}
+
+cmd_rollback() {
+  load_env
+  local target="${1:-}"
+  if [ -z "${target}" ]; then
+    target="$(ls -1dt "${APP_HOME}/backups"/rollback-* 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -z "${target}" ] || [ ! -d "${target}/app/backend" ]; then
+    echo "错误：未找到可用的回滚快照（可在 ${APP_HOME}/backups/ 查看 rollback-* 目录）" >&2
+    exit 1
+  fi
+  if is_systemd_managed; then
+    require_root_for_systemd "restart"
+  fi
+  local was_running=0
+  if is_any_running; then
+    was_running=1
+  fi
+  echo "==> 正在回滚至快照: ${target}"
+  _restore_snapshot "${target}"
+  if [ "${was_running}" = "1" ]; then
+    if is_systemd_managed; then
+      systemctl restart "${SERVICE_NAME}"
+    else
+      cmd_stop
+      cmd_start
+    fi
+    cmd_status || true
+  fi
+  echo "回滚完成！当前版本：$(cmd_version)"
+}
+
+case "${1:-help}" in
+  start)      cmd_start ;;
+  foreground) cmd_foreground ;;
+  stop)       cmd_stop ;;
+  restart)    cmd_restart ;;
+  status)     cmd_status ;;
+  logs)       cmd_logs ;;
+  backup)     cmd_backup ;;
+  check)      cmd_check ;;
+  update)     shift; cmd_update "$@" ;;
+  rollback)   shift; cmd_rollback "$@" ;;
+  version)    cmd_version ;;
+  *)
+    cat <<EOF
+用法: $(basename "$0") <命令>
+
+命令:
+  start       启动服务（systemd 托管时自动调用 systemctl start）
+  stop        停止服务（systemd 托管时自动调用 systemctl stop）
+  restart     重启服务（systemd 托管时自动调用 systemctl restart）
+  status      查看运行状态（同时识别 systemd 与独立后台进程）
+  update      一键热更新（在线拉取 GitHub 或指定本地 200KB 补丁包，含自动备份与失败回滚）
+  rollback    回滚至最近一次热更新前的版本快照
+  foreground  前台启动（供 systemd 调用）
+  logs        持续查看运行日志（systemd 托管时自动联动 journalctl）
+  backup      在线热备份 SQLite 数据库到 backups/
+  check       检查内置 Python 运行时与依赖完整性
+  version     显示版本号
+EOF
+    ;;
+esac
