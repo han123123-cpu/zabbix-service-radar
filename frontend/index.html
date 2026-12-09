@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>业务服务可视化运维看板 · Zabbix</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2314161a'/%3E%3Ctext x='16' y='23' font-size='19' font-family='Arial' font-weight='700' fill='white' text-anchor='middle'%3EZ%3C/text%3E%3C/svg%3E" />
+<script>
+(function(){try{var m=localStorage.getItem("portal.theme")||"system";var d=m==="dark"||(m==="system"&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.dataset.theme=d?"dark":"light";document.documentElement.dataset.themeMode=m;}catch(e){}})();
+</script>
+<link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+<div class="auth-bar" id="authBar" hidden>
+  <span class="auth-title">未授权</span>
+  <span class="auth-desc">该操作或页面需要访问令牌</span>
+  <input id="authToken" type="password" placeholder="输入 PORTAL_TOKEN" autocomplete="off" spellcheck="false" />
+  <button class="btn small primary" id="authSave">验证并保存</button>
+  <span class="auth-err" id="authErr"></span>
+</div>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">Z</div>
+      <div class="brand-text">
+        <strong>Service Radar</strong>
+        <span>Zabbix 服务运维看板</span>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-nav="board">
+        <span class="ico" data-icon="grid"></span><span>业务看板</span>
+      </button>
+      <button class="nav-item" data-nav="search">
+        <span class="ico" data-icon="search"></span><span>服务检索</span>
+      </button>
+      <button class="nav-item" data-nav="assets">
+        <span class="ico" data-icon="server"></span><span>资产管理</span>
+      </button>
+      <button class="nav-item" data-nav="system">
+        <span class="ico" data-icon="sliders"></span><span>系统管理</span>
+      </button>
+    </nav>
+    <div class="side-status" id="sideStatus">
+      <div class="side-status-title">运行状态</div>
+      <div class="side-status-meta" id="sideMeta" style="margin-top:4px;padding-top:0;border-top:0">连接中…</div>
+    </div>
+    <div class="side-foot" id="sideFoot" hidden>
+      <div class="mini-kpi"><em>主机组</em><span id="miniGroups">-</span></div>
+      <div class="mini-kpi"><em>主机</em><span id="miniHosts">-</span></div>
+      <div class="mini-kpi" title="异常服务（失联 + 不可达）"><em>异常</em><span id="miniAbnormal">-</span></div>
+    </div>
+    <div class="side-theme" id="sideTheme" role="radiogroup" aria-label="外观主题">
+      <div class="side-theme-title">颜色主题</div>
+      <div class="theme-seg">
+        <button type="button" data-theme-opt="light" role="radio" aria-checked="false">浅色</button>
+        <button type="button" data-theme-opt="dark" role="radio" aria-checked="false">深色</button>
+        <button type="button" data-theme-opt="system" role="radio" aria-checked="false">跟随系统</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="crumb" id="breadcrumb"></div>
+      </div>
+      <div class="topbar-right">
+        <div class="refresh-box">
+          <label class="switch" title="自动刷新">
+            <input type="checkbox" id="autoRefresh" aria-label="自动刷新" checked />
+            <span class="slider"></span>
+          </label>
+          <span class="refresh-label" id="refreshLabel">自动刷新 30s</span>
+        </div>
+        <label class="demo-toggle" id="demoToggleWrap" hidden title="显示 demo 环境的演示主机；默认隐藏，避免误判为真实业务">
+          <input type="checkbox" id="toggleDemo" aria-label="显示演示数据" />
+          <span>演示</span>
+        </label>
+        <button class="btn ghost" id="btnRefresh"><span class="ico" data-icon="refresh"></span>立即刷新</button>
+        <button class="btn ghost" id="btnScanAll" title="执行前确认主机数与端口上限，扫描期间按钮锁定"><span class="ico" data-icon="radar"></span>全量扫描</button>
+      </div>
+    </header>
+
+    <div class="content" id="content">
+      <div class="loading-block"><span class="spinner"></span> 正在加载看板…</div>
+    </div>
+  </main>
+</div>
+
+<!-- 配置抽屉 -->
+<div class="drawer-mask" id="drawerMask"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" tabindex="-1" inert aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <h3 id="drawerTitle">扫描与告警配置</h3>
+      <p id="drawerSub">所有配置项点选完成，无需编写触发器表达式</p>
+    </div>
+    <button class="icon-btn" id="drawerClose" data-icon="close" aria-label="关闭抽屉"></button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+  <div class="drawer-foot" id="drawerFoot"></div>
+</aside>
+
+<!-- 通用弹窗 -->
+<div class="modal-mask" id="modalMask" inert aria-hidden="true">
+  <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+    <div class="modal-head">
+      <h3 id="modalTitle">标题</h3>
+      <button class="icon-btn" id="modalClose" data-icon="close" aria-label="关闭弹窗"></button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-foot" id="modalFoot"></div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
