@@ -1,0 +1,26 @@
+zabbix_export:
+  version: '6.0'
+  date: '2026-12-09T00:00:00Z'
+  groups:
+    - uuid: 846977d1dfed4968bc5f8bdb363285bc
+      name: 'Templates/Operating systems'
+  templates:
+    - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a4001
+      template: 'Service Radar Agent Enhanced Active Linux'
+      name: 'Service Radar Agent Enhanced Active Linux'
+      description: |
+        Service Radar 可选增强采集模板（主动式，兼容 Zabbix 6.0 / 6.4 / 7.0）。
+        仅需挂接在已运行 agent/install-linux.sh 的单向 Active / Proxy 隔离 Linux 主机上，
+        直接复用原生只读 key 单向推送缓存 JSON（不修改目标机 Zabbix 配置、不重启 Agent），采集端口、真实进程、容器 ID 及源码/二进制精确版本。
+      groups:
+        - name: 'Templates/Operating systems'
+      items:
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a4011
+          name: 'Service Radar: Enhanced Port & Version Inventory'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/var/lib/zabbix-port-info/ports.json]'
+          delay: 15m
+          history: 7d
+          trends: '0'
+          value_type: TEXT
+          description: '通过 Zabbix 原生只读 key 读取 /var/lib/zabbix-port-info/ports.json，返回监听端口、真实进程及源码/rpm/dpkg 精确版本号。'

@@ -1,0 +1,203 @@
+zabbix_export:
+  version: '6.0'
+  date: '2026-12-09T00:00:00Z'
+  groups:
+    - uuid: 846977d1dfed4968bc5f8bdb363285bc
+      name: 'Templates/Operating systems'
+  templates:
+    - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1001
+      template: 'Service Radar Native Active Linux'
+      name: 'Service Radar Native Active Linux'
+      description: |
+        Service Radar 原生只读 Active 采集模板（兼容 Zabbix 6.0 / 6.4 / 7.0）。
+        适用于 Zabbix Proxy 网络隔离区或仅允许 Agent -> Server 单向通信的 Linux 主机。
+        特点：
+        1. 100% 使用 Zabbix Agent 原厂自带只读 key，不修改客户机配置、不开 system.run、不装脚本；
+        2. 零冲突设计：不重复定义官方模板已有的 system.uname / agent.version / 裸 system.sw.packages，可直接叠加链接到「Linux by Zabbix agent active」；
+        3. 内置纯 ES5 JavaScript 预处理：入库前自动把十六进制 /proc/net/* 和 /etc/os-release 转为直观可读的十进制 JSON，过滤 TIME_WAIT/ESTABLISHED 噪声，大幅节省 Zabbix 数据库空间。
+      groups:
+        - name: 'Templates/Operating systems'
+      items:
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1011
+          name: 'Service Radar: Listening TCP IPv4 (/proc/net/tcp)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/proc/net/tcp]'
+          delay: 30m
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          description: '只读采集 IPv4 TCP 监听表，并在入库前预处理为可读 JSON：[{"port":80,"bind":"0.0.0.0"}]。'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var lines = value.split(/\r?\n/);
+                  var seen = {};
+                  var out = [];
+                  for (var i = 1; i < lines.length; i++) {
+                    var p = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
+                    if (p.length < 4 || p[3].toUpperCase() !== '0A') continue;
+                    var hp = p[1].split(':');
+                    if (hp.length !== 2 || hp[0].length !== 8) continue;
+                    var port = parseInt(hp[1], 16);
+                    if (isNaN(port) || port < 1 || port > 65535 || port >= 49152) continue;
+                    var h = hp[0];
+                    var ip = parseInt(h.substr(6, 2), 16) + '.' + parseInt(h.substr(4, 2), 16) + '.' + parseInt(h.substr(2, 2), 16) + '.' + parseInt(h.substr(0, 2), 16);
+                    var key = port + '|' + ip;
+                    if (!seen[key]) { seen[key] = 1; out.push({port: port, bind: ip}); }
+                  }
+                  out.sort(function(a, b) { return a.port - b.port || (a.bind < b.bind ? -1 : (a.bind > b.bind ? 1 : 0)); });
+                  return JSON.stringify(out);
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1012
+          name: 'Service Radar: Listening TCP IPv6 (/proc/net/tcp6)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/proc/net/tcp6]'
+          delay: 30m
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          description: '只读采集 IPv6 TCP 监听表，并在入库前预处理为可读 JSON：[{"port":22,"bind":"::"}]。'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var lines = value.split(/\r?\n/);
+                  var seen = {};
+                  var out = [];
+                  for (var i = 1; i < lines.length; i++) {
+                    var p = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
+                    if (p.length < 4 || p[3].toUpperCase() !== '0A') continue;
+                    var hp = p[1].split(':');
+                    if (hp.length !== 2 || hp[0].length !== 32) continue;
+                    var port = parseInt(hp[1], 16);
+                    if (isNaN(port) || port < 1 || port > 65535 || port >= 49152) continue;
+                    var h = hp[0].toLowerCase();
+                    var ip;
+                    if (h === '00000000000000000000000000000000') ip = '::';
+                    else if (h === '00000000000000000000000001000000') ip = '::1';
+                    else if (h.substr(0, 24) === '0000000000000000ffff0000') {
+                      var v4 = h.substr(24, 8);
+                      ip = parseInt(v4.substr(6, 2), 16) + '.' + parseInt(v4.substr(4, 2), 16) + '.' + parseInt(v4.substr(2, 2), 16) + '.' + parseInt(v4.substr(0, 2), 16);
+                    } else {
+                      var segs = [];
+                      for (var w = 0; w < 32; w += 8) {
+                        segs.push(h.substr(w + 6, 2) + h.substr(w + 4, 2));
+                        segs.push(h.substr(w + 2, 2) + h.substr(w, 2));
+                      }
+                      ip = segs.join(':');
+                    }
+                    var key = port + '|' + ip;
+                    if (!seen[key]) { seen[key] = 1; out.push({port: port, bind: ip}); }
+                  }
+                  out.sort(function(a, b) { return a.port - b.port || (a.bind < b.bind ? -1 : (a.bind > b.bind ? 1 : 0)); });
+                  return JSON.stringify(out);
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1013
+          name: 'Service Radar: Listening UDP IPv4 (/proc/net/udp)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/proc/net/udp]'
+          delay: 30m
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          description: '只读采集 IPv4 UDP 监听表，并在入库前预处理为可读 JSON：[{"port":53,"bind":"0.0.0.0"}]。'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var lines = value.split(/\r?\n/);
+                  var seen = {};
+                  var out = [];
+                  for (var i = 1; i < lines.length; i++) {
+                    var p = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
+                    if (p.length < 4 || p[3].toUpperCase() !== '07') continue;
+                    var hp = p[1].split(':');
+                    if (hp.length !== 2 || hp[0].length !== 8) continue;
+                    var port = parseInt(hp[1], 16);
+                    if (isNaN(port) || port < 1 || port > 65535 || port >= 49152) continue;
+                    var h = hp[0];
+                    var ip = parseInt(h.substr(6, 2), 16) + '.' + parseInt(h.substr(4, 2), 16) + '.' + parseInt(h.substr(2, 2), 16) + '.' + parseInt(h.substr(0, 2), 16);
+                    var key = port + '|' + ip;
+                    if (!seen[key]) { seen[key] = 1; out.push({port: port, bind: ip}); }
+                  }
+                  out.sort(function(a, b) { return a.port - b.port || (a.bind < b.bind ? -1 : (a.bind > b.bind ? 1 : 0)); });
+                  return JSON.stringify(out);
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1014
+          name: 'Service Radar: Listening UDP IPv6 (/proc/net/udp6)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/proc/net/udp6]'
+          delay: 30m
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          description: '只读采集 IPv6 UDP 监听表，并在入库前预处理为可读 JSON：[{"port":123,"bind":"::"}]。'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var lines = value.split(/\r?\n/);
+                  var seen = {};
+                  var out = [];
+                  for (var i = 1; i < lines.length; i++) {
+                    var p = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
+                    if (p.length < 4 || p[3].toUpperCase() !== '07') continue;
+                    var hp = p[1].split(':');
+                    if (hp.length !== 2 || hp[0].length !== 32) continue;
+                    var port = parseInt(hp[1], 16);
+                    if (isNaN(port) || port < 1 || port > 65535 || port >= 49152) continue;
+                    var h = hp[0].toLowerCase();
+                    var ip;
+                    if (h === '00000000000000000000000000000000') ip = '::';
+                    else if (h === '00000000000000000000000001000000') ip = '::1';
+                    else if (h.substr(0, 24) === '0000000000000000ffff0000') {
+                      var v4 = h.substr(24, 8);
+                      ip = parseInt(v4.substr(6, 2), 16) + '.' + parseInt(v4.substr(4, 2), 16) + '.' + parseInt(v4.substr(2, 2), 16) + '.' + parseInt(v4.substr(0, 2), 16);
+                    } else {
+                      var segs = [];
+                      for (var w = 0; w < 32; w += 8) {
+                        segs.push(h.substr(w + 6, 2) + h.substr(w + 4, 2));
+                        segs.push(h.substr(w + 2, 2) + h.substr(w, 2));
+                      }
+                      ip = segs.join(':');
+                    }
+                    var key = port + '|' + ip;
+                    if (!seen[key]) { seen[key] = 1; out.push({port: port, bind: ip}); }
+                  }
+                  out.sort(function(a, b) { return a.port - b.port || (a.bind < b.bind ? -1 : (a.bind > b.bind ? 1 : 0)); });
+                  return JSON.stringify(out);
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1015
+          name: 'Service Radar: OS Release (/etc/os-release)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.file.contents[/etc/os-release]'
+          delay: 6h
+          history: 1d
+          trends: '0'
+          value_type: TEXT
+          description: '只读采集发行版画像，并在入库前预处理为结构化 JSON 对象。'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var lines = value.split(/\r?\n/);
+                  var out = {};
+                  for (var i = 0; i < lines.length; i++) {
+                    var line = lines[i].replace(/^\s+|\s+$/g, '');
+                    if (!line || line.charAt(0) === '#') continue;
+                    var eq = line.indexOf('=');
+                    if (eq <= 0) continue;
+                    var k = line.substr(0, eq).replace(/^\s+|\s+$/g, '');
+                    var v = line.substr(eq + 1).replace(/^\s+|\s+$/g, '');
+                    if (v.length >= 2 && ((v.charAt(0) === '"' && v.charAt(v.length - 1) === '"') || (v.charAt(0) === "'" && v.charAt(v.length - 1) === "'"))) {
+                      v = v.substr(1, v.length - 2);
+                    }
+                    if (k) out[k] = v;
+                  }
+                  return JSON.stringify(out);
+        - uuid: 4a9e3b2c1d8f4e7a9c6b5d4e3f2a1016
+          name: 'Service Radar: Service Packages (system.sw.packages)'
+          type: ZABBIX_ACTIVE
+          key: 'system.sw.packages["^(openssh|nginx|openresty|apache2|httpd|haproxy|caddy|mysql|mariadb|percona|postgresql|redis|memcached|mongodb|rabbitmq|elasticsearch|bind|dnsmasq|unbound|chrony|ntp|snmp|net-snmp|postfix|exim|sendmail|vsftpd|proftpd|samba|tomcat|grafana|prometheus|zabbix)",all,full]'
+          delay: 1d
+          history: 2d
+          trends: '0'
+          value_type: TEXT
+          description: '全版本兼容（Zabbix 5.x/6.0/6.4/7.0 Agent 1 & 2）的服务端软件包清单（与官方模板零 key 冲突），供 Service Radar 识别服务组件与版本号。'
