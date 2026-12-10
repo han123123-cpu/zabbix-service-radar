@@ -4,7 +4,7 @@ import { STATE, STATUS_TEXT } from "../state.js";
 import { esc, toast, setContent, icon, emptyState, breadcrumb, hydrateIcons, statusClass, timeAgo, withDemo } from "../ui.js";
 
 const P = () => window.Portal;
-const searchState = { q: "", scope: "all", selected: new Set(), proto: "all", status: "all" };
+const searchState = { q: "", scope: "all", selected: new Set(), proto: "all", status: "all", discovery: "all", proxy: "all" };
 
 async function renderSearch() {
   breadcrumb([{ label: "服务检索" }]);
@@ -25,7 +25,13 @@ function fetchResults() {
   if (searchState.scope === "custom" && searchState.selected.size === 0) {
     return Promise.resolve({ rows: [], matched: 0, counts: { all: 0, normal: 0, warning: 0, abnormal: 0, offline: 0 } });
   }
-  const params = new URLSearchParams({ q: searchState.q, proto: searchState.proto, status: searchState.status });
+  const params = new URLSearchParams({
+    q: searchState.q,
+    proto: searchState.proto,
+    status: searchState.status,
+    discovery: searchState.discovery,
+    proxy: searchState.proxy,
+  });
   if (searchState.scope === "custom") params.set("groupids", [...searchState.selected].join(","));
   return api(withDemo(`/api/services/search?${params.toString()}`));
 }
@@ -77,6 +83,18 @@ function paint(groups, data) {
         <div class="toolbar-divider"></div>
         <div class="seg" id="ssProto" aria-label="传输协议">${protoSeg}</div>
         <div class="seg" id="ssScope" aria-label="检索范围">${scopeSeg}</div>
+        <select class="select" id="ssDiscovery" style="width:142px" title="按采集来源筛选">
+          <option value="all" ${searchState.discovery === "all" ? "selected" : ""}>全部采集来源</option>
+          <option value="agent_proc" ${searchState.discovery === "agent_proc" ? "selected" : ""}>被动 Agent 零扫</option>
+          <option value="zabbix_active" ${searchState.discovery === "zabbix_active" ? "selected" : ""}>Zabbix 模板上报</option>
+          <option value="network" ${searchState.discovery === "network" ? "selected" : ""}>网络探测</option>
+        </select>
+        <select class="select" id="ssProxy" style="width:146px" title="按 Proxy / 直连链路筛选">
+          <option value="all" ${searchState.proxy === "all" ? "selected" : ""}>全部链路</option>
+          <option value="direct" ${searchState.proxy === "direct" ? "selected" : ""}>仅直连主机</option>
+          <option value="proxy" ${searchState.proxy === "proxy" ? "selected" : ""}>仅 Proxy 主机</option>
+          ${(data.proxies || []).map((p) => `<option value="${esc(p.name)}" ${searchState.proxy === p.name ? "selected" : ""}>Proxy: ${esc(p.name)}</option>`).join("")}
+        </select>
       </div>
       <div class="panel-toolbar-sub" id="ssGroupWrap" style="${searchState.scope === "custom" ? "" : "display:none"}">
         <span class="panel-toolbar-label">勾选主机组：</span>
@@ -121,6 +139,14 @@ function bindFilters() {
     document.querySelectorAll("#ssProto button").forEach((b) => b.classList.toggle("on", b === btn));
     refreshResults();
   }));
+  document.getElementById("ssDiscovery")?.addEventListener("change", (e) => {
+    searchState.discovery = e.target.value;
+    refreshResults();
+  });
+  document.getElementById("ssProxy")?.addEventListener("change", (e) => {
+    searchState.proxy = e.target.value;
+    refreshResults();
+  });
 }
 
 function paintStatusChips(counts) {
@@ -169,6 +195,9 @@ function paintResults(data) {
 
 function rowHtml(r) {
   const groups = (r.groups || []).map((g) => esc(g.name)).join("、") || "—";
+  const proxyTag = r.proxy_name ? ` <span class="badge warn" style="font-size:10px">Proxy: ${esc(r.proxy_name)}</span>` : "";
+  const discMap = { agent_proc: "零扫", zabbix_active: "Zabbix模板", network: "网络" };
+  const discTag = r.discovery && discMap[r.discovery] ? ` <span class="ss-sub">· ${discMap[r.discovery]}</span>` : "";
   const rt = r.rt_ms != null ? `${Math.round(r.rt_ms)} ms` : "—";
   const compTag = r.is_companion
     ? ` <span class="tag companion" title="${esc(r.companion_desc || "主服务附属端口")}">${esc(r.companion_parent ? `${r.companion_parent} 附属` : "附属")}</span>`
@@ -181,7 +210,7 @@ function rowHtml(r) {
   return `
     <tr data-hostid="${esc(r.hostid)}">
       <td class="mono">${r.ip ? esc(r.ip) : '<span class="badge warn">无 IP</span>'}</td>
-      <td><div class="host-name">${esc(r.host_name)}</div><div class="ss-sub">${groups}</div></td>
+      <td><div class="host-name">${esc(r.host_name)}${proxyTag}</div><div class="ss-sub">${groups}${discTag}</div></td>
       <td class="mono">${r.port}<span class="ss-proto">${r.proto.toUpperCase()}</span></td>
       <td><div class="host-name">${esc(r.service || "未知服务")}${compTag}</div>${r.protocol ? `<div class="ss-sub">${esc(r.protocol)}</div>` : ""}</td>
       <td><div class="ss-ver" title="${esc(r.version || r.companion_desc || "")}">${verHtml}</div></td>
@@ -208,7 +237,13 @@ async function exportInventoryJson() {
     let generatedAt = "";
     let total = 0;
     while (true) {
-      const params = new URLSearchParams({ state: "open", limit: String(limit), offset: String(offset) });
+      const params = new URLSearchParams({
+        state: "open",
+        limit: String(limit),
+        offset: String(offset),
+        discovery: searchState.discovery,
+        proxy: searchState.proxy,
+      });
       if (searchState.scope === "custom") params.set("groupids", [...searchState.selected].join(","));
       const page = await api(withDemo(`/api/inventory/services?${params.toString()}`));
       generatedAt = page.generated_at || generatedAt;

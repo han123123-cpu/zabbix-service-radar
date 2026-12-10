@@ -167,11 +167,13 @@ function hostRow(host, selection) {
   const portParts = [`开放 ${host.open_ports || 0}`];
   if (host.abnormal_ports) portParts.push(`失联 ${host.abnormal_ports}`);
   if (host.unreachable_ports) portParts.push(`不可达 ${host.unreachable_ports}`);
+  const proxyTag = host.proxy_name ? ` <span class="badge warn" title="经由 Zabbix Proxy 监控">Proxy: ${esc(host.proxy_name)}</span>` : "";
+  const modeTag = host.agent_mode === "active" ? ' <span class="badge ok" title="Zabbix Active 主动式模板">主动式</span>' : "";
   return `
     <tr data-hostid="${host.hostid}" class="${checked ? "selected" : ""}">
       <td><input type="checkbox" class="checkbox row-check" ${checked ? "checked" : ""} /></td>
       <td>
-        <div class="host-name">${esc(host.name)} ${host.env === "demo" ? '<span class="badge off">演示</span>' : ""}</div>
+        <div class="host-name">${esc(host.name)} ${host.env === "demo" ? '<span class="badge off">演示</span>' : ""}${proxyTag}${modeTag}</div>
         ${(host.host && host.host !== host.ip) || !host.enabled
           ? `<div class="host-tech">${host.host && host.host !== host.ip ? esc(host.host) : ""}${!host.enabled ? (host.host && host.host !== host.ip ? " · 监控停用" : "监控停用") : ""}</div>`
           : ""}

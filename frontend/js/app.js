@@ -12,6 +12,7 @@ import {
 import { renderHosts } from "./views/hosts.js";
 import { renderScope } from "./views/scope.js";
 import { renderManage } from "./views/manage.js";
+import { renderTemplates } from "./views/templates.js";
 import { preferredAssetsTab } from "./views/assets.js";
 import { renderSearch } from "./views/search.js";
 import { renderServices } from "./views/services.js";
@@ -75,6 +76,40 @@ function hideAuthBar() {
   if (err) err.textContent = "";
 }
 
+function applyZabbixHomeLink(url) {
+  const link = document.getElementById("sideZabbixHome");
+  if (!link) return;
+  const clean = String(url || "").trim();
+  if (clean && /^https?:\/\//i.test(clean)) {
+    link.href = clean;
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+}
+
+async function refreshSidebarDiagnostics() {
+  try {
+    if (!authToken()) {
+      document.getElementById("sideMeta").textContent = "待令牌验证";
+      applyZabbixHomeLink("");
+      return;
+    }
+    const health = await api("/api/diagnostics");
+    applyZabbixHomeLink(health.zabbix_frontend);
+    let groupTotal = health.groups;
+    let hostTotal = health.hosts;
+    // 侧栏与顶部 KPI 同源：诊断接口报的是 Zabbix 全量主机，含未纳管/演示，不能直接当纳管数
+    try {
+      const summary = await api(withDemo("/api/summary"));
+      groupTotal = summary.group_total;
+      hostTotal = summary.host_total;
+    } catch (e) { /* 摘要失败时退回 Zabbix 全量口径 */ }
+    document.getElementById("sideMeta").textContent =
+      `Zabbix ${health.zabbix_version || "?"} · ${groupTotal ?? "?"} 组 / ${hostTotal ?? "?"} 主机`;
+  } catch (e) { /* ignore */ }
+}
+
 async function saveAuthToken() {
   const input = document.getElementById("authToken");
   const err = document.getElementById("authErr");
@@ -94,6 +129,7 @@ async function saveAuthToken() {
     hideAuthBar();
     // 全站令牌后 /api/settings 也要鉴权：授权成功必须先补加载，否则倒计时和端口范围一直是兜底值
     try { await loadSettings(true); } catch (e) { /* 设置加载失败不阻断进入 */ }
+    refreshSidebarDiagnostics();
     STATE.countdown = STATE.refreshSeconds;
     updateRefreshLabel();
     setAuthActionsEnabled(true);
@@ -149,6 +185,7 @@ async function route() {
     STATE.view = "assets";
     const sub = parts[1] || preferredAssetsTab();
     if (sub === "manage") return renderManage(parts[2] || null);
+    if (sub === "templates") return renderTemplates();
     return renderScope(parts[2] || null);
   }
 
@@ -413,7 +450,7 @@ async function openHostConfig(hostid) {
     const cfg = data.config;
     document.getElementById("drawerTitle").textContent = `扫描与告警配置 · ${data.host.name}`;
     document.getElementById("drawerSub").textContent = "修改后仅影响该主机，保存即写入服务端扫描计划";
-    document.getElementById("drawerBody").innerHTML = configForm(cfg, "host", data.settings, data.host);
+    document.getElementById("drawerBody").innerHTML = configForm(cfg, "host", data.settings, data.host, { ownCollectMode: (data.own && data.own.collect_mode) || "" });
     document.getElementById("drawerFoot").innerHTML = `
       <button class="btn small danger" id="btnDisableHost">${data.config.enabled ? "停用监控" : "启用监控"}</button>
       <div style="flex:1"></div>
@@ -459,7 +496,7 @@ async function openGroupConfig(groupid) {
     const cfg = { ...settings, ...Object.fromEntries(Object.entries(data.config || {}).filter(([, v]) => v !== null)) };
     document.getElementById("drawerTitle").textContent = `分组扫描配置`;
     document.getElementById("drawerSub").textContent = "默认只保存分组默认值；是否下发到组内在管主机由你在底部勾选决定";
-    document.getElementById("drawerBody").innerHTML = configForm(cfg, "group", settings, null, { managedCount, applicableCount });
+    document.getElementById("drawerBody").innerHTML = configForm(cfg, "group", settings, null, { managedCount, applicableCount, ownCollectMode: (data.config && data.config.collect_mode) || "" });
     document.getElementById("drawerFoot").innerHTML = `
       <div style="flex:1"></div>
       <button class="btn" id="btnCancelConfig">取消</button>
@@ -488,7 +525,7 @@ async function openGroupConfig(groupid) {
 
 const CFG_FIELD_LABELS = {
   port_spec: "端口范围", interval: "扫描频率", protos: "探测协议", exclude_system: "系统端口",
-  sshd_mode: "SSHD 展示", alert_duration: "失联时长", alert_severity: "告警级别", enabled: "监控开关",
+  sshd_mode: "SSHD 展示", collect_mode: "采集策略", alert_duration: "失联时长", alert_severity: "告警级别", enabled: "监控开关",
   scan_mode: "探测模式", scan_concurrency: "并发连接数", blacklist: "端口黑名单",
   whitelist: "端口白名单", warn_rt: "延迟告警阈值", refresh_interval: "自动刷新间隔",
   system_ports: "系统端口清单", actor: "操作人",
@@ -537,6 +574,15 @@ function configForm(cfg, kind, settings, host, extra = {}) {
     <div class="form-section">
       <h4>扫描范围与频率</h4>
       <p>默认纯扫描：端口探测和版本识别都在看板侧完成，业务主机不需要安装任何东西。启用 Agent 只读补全后，才会额外读取监听端口对应的进程与包版本。</p>
+      <div class="field" style="margin-bottom:12px">
+        <label for="cfgCollectMode">采集策略（三模式可覆盖）</label>
+        <select class="select" id="cfgCollectMode">
+          <option value="" ${!extra.ownCollectMode ? "selected" : ""}>继承上级（当前生效：${cfg.collect_mode === "zabbix" ? "仅 Zabbix 模板（零发包）" : cfg.collect_mode === "radar" ? "仅 Service Radar" : "自动混合"}）</option>
+          <option value="hybrid" ${extra.ownCollectMode === "hybrid" ? "selected" : ""}>自动混合（增强脚本优先 → 原生模板兜底 → 无模板时 Radar 直扫）</option>
+          <option value="radar" ${extra.ownCollectMode === "radar" ? "selected" : ""}>仅 Service Radar 探测（纯直连，不读模板）</option>
+          <option value="zabbix" ${extra.ownCollectMode === "zabbix" ? "selected" : ""}>仅 Zabbix 模板（零网络发包）</option>
+        </select>
+      </div>
       <div class="field">
         <label>扫描端口范围</label>
         <div class="port-view" id="cfgPortsView"></div>
@@ -662,6 +708,8 @@ function collectConfigForm() {
     alert_severity: parseInt(document.getElementById("cfgAlertSeverity").value || "4", 10),
     enabled: document.getElementById("cfgEnabled").checked ? 1 : 0,
   };
+  const collectSel = document.getElementById("cfgCollectMode");
+  if (collectSel) payload.collect_mode = collectSel.value;
   const blacklist = document.getElementById("cfgBlacklist");
   const whitelist = document.getElementById("cfgWhitelist");
   if (blacklist) payload.blacklist = blacklist.value.trim();
@@ -852,24 +900,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   if (authToken()) {
     try { await loadSettings(); } catch (e) { /* 页面仍可加载 */ }
   }
-  try {
-    // 健康细节（DB 路径 / Zabbix 拓扑）已移到鉴权接口；未授权时不请求、不展示
-    if (authToken()) {
-      const health = await api("/api/diagnostics");
-      let groupTotal = health.groups;
-      let hostTotal = health.hosts;
-      // 侧栏与顶部 KPI 同源：诊断接口报的是 Zabbix 全量主机，含未纳管/演示，不能直接当纳管数
-      try {
-        const summary = await api(withDemo("/api/summary"));
-        groupTotal = summary.group_total;
-        hostTotal = summary.host_total;
-      } catch (e) { /* 摘要失败时退回 Zabbix 全量口径 */ }
-      document.getElementById("sideMeta").textContent =
-        `Zabbix ${health.zabbix_version || "?"} · ${groupTotal ?? "?"} 组 / ${hostTotal ?? "?"} 主机`;
-    } else {
-      document.getElementById("sideMeta").textContent = "待令牌验证";
-    }
-  } catch (e) { /* ignore */ }
+  await refreshSidebarDiagnostics();
   // 总览页由 renderOverview 的 summary 直接填侧栏，避免首屏再跑一遍完整 overview
   if (location.hash && !/^#\/?(groups)?$/.test(location.hash)) refreshSideKpis();
   if (!location.hash) location.hash = "#/groups";

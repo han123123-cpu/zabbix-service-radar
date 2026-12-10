@@ -103,7 +103,19 @@ a { color: var(--brand); text-decoration: none; }
 .mini-kpi em { font-style: normal; font-size: 12px; color: var(--muted); }
 .mini-kpi span { font-size: 15px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
 
-.side-theme { margin-top: auto; padding-top: 14px; }
+.side-bottom { margin-top: auto; padding-top: 14px; display: flex; flex-direction: column; gap: 12px; }
+.side-zbx-link {
+  display: flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 9px 12px; border-radius: 10px;
+  background: #f7f8fa; border: 1px solid var(--line);
+  color: var(--ink-2); font-size: 12.5px; font-weight: 500; text-decoration: none;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.side-zbx-link[hidden] { display: none; }
+.side-zbx-link:hover { background: #eef1f5; border-color: #d5d9e2; color: var(--ink); }
+.side-zbx-link .ico, .side-zbx-link .ico svg { width: 14px; height: 14px; }
+
+.side-theme { padding-top: 0; }
 .side-theme-title { font-size: 11px; letter-spacing: 1px; color: var(--muted); margin-bottom: 7px; padding-left: 2px; }
 .theme-seg {
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;
@@ -509,7 +521,7 @@ table.host-table { width: 100%; border-collapse: collapse; min-width: 720px; }
     flex-direction: row; background: var(--panel); border-right: 0; border-top: 1px solid var(--line);
     z-index: 40;
   }
-  .brand, .side-status, .side-foot, .side-theme { display: none; }
+  .brand, .side-status, .side-foot, .side-bottom, .side-theme { display: none; }
   .nav { flex-direction: row; width: 100%; gap: 4px; }
   .nav-item {
     flex: 1; flex-direction: column; justify-content: center; gap: 2px;
@@ -912,6 +924,8 @@ table.ss-table { min-width: 720px; }
 [data-theme="dark"] .mini-kpi { background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.07); }
 [data-theme="dark"] .mini-kpi em { color: #8b94a5; }
 [data-theme="dark"] .mini-kpi span { color: #f4f4f5; }
+[data-theme="dark"] .side-zbx-link { background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.08); color: #d4d6da; }
+[data-theme="dark"] .side-zbx-link:hover { background: rgba(255,255,255,.09); border-color: rgba(255,255,255,.16); color: #fff; }
 [data-theme="dark"] .side-theme-title { color: #8b94a5; }
 [data-theme="dark"] .theme-seg { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.08); }
 [data-theme="dark"] .theme-seg button { color: #8b94a5; }

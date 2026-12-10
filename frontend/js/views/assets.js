@@ -1,19 +1,20 @@
-/* 资产管理公共页签条：聚合「纳管范围」与「主机与分组」。 */
+/* 资产管理公共页签条：聚合「纳管范围」「主机与分组」与「Zabbix 模板」。 */
 
 const ASSETS_TABS = [
   { id: "scope", label: "纳管范围", hash: "#/assets/scope" },
   { id: "manage", label: "主机与分组", hash: "#/assets/manage" },
+  { id: "templates", label: "Zabbix 模板", hash: "#/assets/templates" },
 ];
 
 function rememberAssetsTab(tabId) {
-  if (tabId !== "scope" && tabId !== "manage") return;
+  if (!["scope", "manage", "templates"].includes(tabId)) return;
   try { localStorage.setItem("portal.assets.tab", tabId); } catch (err) { /* ignore */ }
 }
 
 function preferredAssetsTab() {
   try {
     const saved = localStorage.getItem("portal.assets.tab");
-    if (saved === "manage" || saved === "scope") return saved;
+    if (["manage", "scope", "templates"].includes(saved)) return saved;
   } catch (err) { /* ignore */ }
   return "scope";
 }

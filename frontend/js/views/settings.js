@@ -72,6 +72,8 @@ async function renderSettings(initialTab = null) {
     if (initialTab && activateSystemTab) activateSystemTab(initialTab);
     else if (document.querySelector(".settings-tab.on")?.dataset.tab === "audit") {
       mountAuditPane(document.getElementById("auditPaneBody"));
+    } else if (document.querySelector(".settings-tab.on")?.dataset.tab === "templates") {
+      mountTemplatesPane(document.getElementById("templatesPaneBody"));
     }
     return;
   }
@@ -85,6 +87,7 @@ async function renderSettings(initialTab = null) {
     ]);
     const cfg = data.settings;
     const scanMode = ["standard", "gentle"].includes(cfg.scan_mode) ? cfg.scan_mode : "gentle";
+    const collectMode = ["hybrid", "radar", "zabbix"].includes(cfg.collect_mode) ? cfg.collect_mode : "hybrid";
     const autoScanOn = String(cfg.auto_scan ?? "1") !== "0";
     const autoEnrollOn = String(cfg.auto_enroll ?? "0") === "1";
     const portCount = countSpecPorts(cfg.port_spec);
@@ -144,6 +147,32 @@ async function renderSettings(initialTab = null) {
                     </div>
                   </div>
                   <div class="help" id="gIntervalHint">${esc(formatDurationZh(cfg.interval))}（范围 60–86400 秒；分组或单主机未单独覆盖时默认生效）</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="cfg-card">
+              <div class="cfg-card-head">
+                <div>
+                  <h4>采集策略（三模式切换）</h4>
+                  <p>全局默认生效；同时支持在「分组扫描配置」或「单机配置」中按网段单独覆盖</p>
+                </div>
+              </div>
+              <div class="cfg-card-body">
+                <input type="hidden" id="gCollectMode" value="${esc(collectMode)}" />
+                <div class="mode-cards" id="gCollectModeCards" role="radiogroup" aria-label="采集策略" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+                  <button type="button" class="mode-card ${collectMode === "hybrid" ? "on" : ""}" data-collect-mode="hybrid" role="radio" aria-checked="${collectMode === "hybrid" ? "true" : "false"}">
+                    <div class="mode-card-head"><strong>自动混合模式</strong><span class="badge ok">推荐</span></div>
+                    <p>优先读取 Zabbix 数据库采集结果（有增强脚本优先用脚本，普通原生模板兜底，Radar 免扫仅展示）；均未配置时再自动回退 Radar 直扫</p>
+                  </button>
+                  <button type="button" class="mode-card ${collectMode === "radar" ? "on" : ""}" data-collect-mode="radar" role="radio" aria-checked="${collectMode === "radar" ? "true" : "false"}">
+                    <div class="mode-card-head"><strong>仅 Service Radar</strong><span class="badge off">纯直连探测</span></div>
+                    <p>仅执行被动 Agent 零扫与旁路协议握手，不读取 Zabbix 采集模板</p>
+                  </button>
+                  <button type="button" class="mode-card ${collectMode === "zabbix" ? "on" : ""}" data-collect-mode="zabbix" role="radio" aria-checked="${collectMode === "zabbix" ? "true" : "false"}">
+                    <div class="mode-card-head"><strong>仅 Zabbix 模板</strong><span class="badge warn">零网络发包</span></div>
+                    <p>不向业务机发送任何探测包，100% 只读消费 Zabbix 数据库中的增强脚本/原生模板数据，Radar 仅做展示与本地 SQLite 检索缓存</p>
+                  </button>
                 </div>
               </div>
             </div>
@@ -354,6 +383,7 @@ async function renderSettings(initialTab = null) {
       warn_rt: String(document.getElementById("gWarnRt").value ?? "").trim(),
       refresh_interval: String(document.getElementById("gRefresh").value ?? "").trim(),
       scan_mode: document.getElementById("gScanMode").value,
+      collect_mode: document.getElementById("gCollectMode").value,
       scan_concurrency: String(document.getElementById("gConcurrency").value ?? "").trim(),
       agent_enrich: document.getElementById("gAgentEnrich").checked ? 1 : 0,
       exclude_system: document.getElementById("gExclude").checked ? 1 : 0,
@@ -446,6 +476,20 @@ async function renderSettings(initialTab = null) {
       if (el.tagName === "INPUT" && el.type !== "checkbox" && el.type !== "hidden") {
         el.addEventListener("input", syncDirtyState);
       }
+    });
+
+    const collectInput = document.getElementById("gCollectMode");
+    document.querySelectorAll("#gCollectModeCards [data-collect-mode]").forEach((card) => {
+      card.addEventListener("click", () => {
+        if (!collectInput) return;
+        collectInput.value = card.dataset.collectMode;
+        document.querySelectorAll("#gCollectModeCards [data-collect-mode]").forEach((c) => {
+          const on = c === card;
+          c.classList.toggle("on", on);
+          c.setAttribute("aria-checked", on ? "true" : "false");
+        });
+        syncDirtyState();
+      });
     });
 
     const modeInput = document.getElementById("gScanMode");
@@ -554,11 +598,11 @@ function bindSettingsTabs(initialTab = null) {
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
     panes.forEach((pane) => { pane.hidden = pane.dataset.tab !== target; });
-    const isAudit = target === "audit";
+    const hideSave = target === "audit";
     const saveActions = document.getElementById("settingsSaveActions");
-    if (saveActions) saveActions.hidden = isAudit;
+    if (saveActions) saveActions.hidden = hideSave;
     breadcrumb([{ label: "系统管理", hash: "#/system/probe" }, { label: labelMap[target] || target }]);
-    if (isAudit) mountAuditPane(document.getElementById("auditPaneBody"));
+    if (target === "audit") mountAuditPane(document.getElementById("auditPaneBody"));
     try { localStorage.setItem("portal.settings.tab", target); } catch (err) { /* 忽略隐私模式写入失败 */ }
   };
   buttons.forEach((btn) => btn.addEventListener("click", () => activate(btn.dataset.tab)));

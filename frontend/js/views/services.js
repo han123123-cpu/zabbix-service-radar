@@ -24,6 +24,16 @@ async function renderServices(hostid) {
     const agentBadge = host.agent.code === "online" ? '<span class="badge ok">Agent 在线</span>'
       : host.agent.code === "none" ? '<span class="badge off">Agent 未登记</span>'
       : host.agent.code === "offline" ? '<span class="badge bad">Agent 离线</span>' : '<span class="badge off">Agent 未知</span>';
+    const discoveryBadge = host.discovery === "zabbix_active"
+      ? '<span class="badge ok" title="由 Zabbix 原生/增强模板采集并由 Service Radar 自动解析">Zabbix 模板上报</span>'
+      : host.discovery === "agent_proc"
+      ? '<span class="badge" title="直连被动 Agent 零扫发现全量监听端口">被动 Agent 零扫</span>'
+      : host.discovery === "network"
+      ? '<span class="badge" title="旁路网络只读探测与协议指纹识别">网络探测</span>'
+      : "";
+    const proxyBadge = host.proxy_name ? `<span class="badge warn" title="该主机归属 Zabbix Proxy 监控">Proxy: ${esc(host.proxy_name)}</span>` : "";
+    const modeBadge = host.agent_mode === "active" ? '<span class="badge ok" title="主动式 Agent">主动式</span>'
+      : host.agent_mode === "passive" ? '<span class="badge off" title="被动式 Agent">被动式</span>' : "";
 
     const html = `
       <div class="page-head" style="align-items:flex-start">
@@ -32,6 +42,9 @@ async function renderServices(hostid) {
           <div class="host-meta">
             <span>IP <b class="mono">${host.ip ? esc(host.ip) : '<button class="link-btn" id="btnFixIp" title="没有 IP 无法扫描，点击补录">补录 IP</button>'}</b></span>
             <span>${agentBadge}</span>
+            ${proxyBadge ? `<span>${proxyBadge}</span>` : ""}
+            ${modeBadge ? `<span>${modeBadge}</span>` : ""}
+            ${discoveryBadge ? `<span>${discoveryBadge}</span>` : ""}
             <span>开放端口 <b>${detail.counts.open ?? detail.counts.total}</b></span>
             ${detail.counts.companion > 0 ? `<span>附属端口 <b>${detail.counts.companion}</b></span>` : ""}
             <span style="color:var(--danger)">异常 <b>${detail.counts.abnormal}</b></span>
