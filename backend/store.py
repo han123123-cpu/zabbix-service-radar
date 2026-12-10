@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS group_cfg (
     protos TEXT,
     exclude_system INTEGER,
     sshd_mode TEXT,
+    collect_mode TEXT,
     alert_duration INTEGER,
     alert_severity INTEGER,
     updated_at TEXT
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS host_cfg (
     protos TEXT,
     exclude_system INTEGER,
     sshd_mode TEXT,
+    collect_mode TEXT,
     alert_duration INTEGER,
     alert_severity INTEGER,
     source TEXT,
@@ -137,7 +139,8 @@ CREATE TABLE IF NOT EXISTS host_state (
     abnormal_ports INTEGER,
     warning_ports INTEGER,
     message TEXT,
-    os_info TEXT
+    os_info TEXT,
+    discovery TEXT
 );
 CREATE TABLE IF NOT EXISTS demo_host (
     hostid TEXT PRIMARY KEY,
@@ -254,9 +257,16 @@ def connect() -> sqlite3.Connection:
                 _conn.execute("ALTER TABLE host_cfg ADD COLUMN env TEXT DEFAULT 'prod'")
                 # 旧的演示主机以 source='demo' 标记，升级时补上 env，避免演示数据混入生产视图
                 _conn.execute("UPDATE host_cfg SET env='demo' WHERE source='demo'")
+            if "collect_mode" not in host_cols:
+                _conn.execute("ALTER TABLE host_cfg ADD COLUMN collect_mode TEXT")
+            group_cols = {row[1] for row in _conn.execute("PRAGMA table_info(group_cfg)")}
+            if "collect_mode" not in group_cols:
+                _conn.execute("ALTER TABLE group_cfg ADD COLUMN collect_mode TEXT")
             state_cols = {row[1] for row in _conn.execute("PRAGMA table_info(host_state)")}
             if "os_info" not in state_cols:
                 _conn.execute("ALTER TABLE host_state ADD COLUMN os_info TEXT")
+            if "discovery" not in state_cols:
+                _conn.execute("ALTER TABLE host_state ADD COLUMN discovery TEXT")
             _migrate_timestamps(_conn)
             # 仅当用户从未改过出厂 system_ports 时，自动把旧默认值中的数据库/缓存端口移出
             if not _conn.execute("SELECT value FROM meta WHERE key='system_ports_v2'").fetchone():
@@ -327,19 +337,21 @@ def save_group_cfg(groupid: str, data: dict[str, Any]) -> None:
         "protos": data.get("protos", current.get("protos")),
         "exclude_system": data.get("exclude_system", current.get("exclude_system")),
         "sshd_mode": data.get("sshd_mode", current.get("sshd_mode")),
+        "collect_mode": data["collect_mode"] if "collect_mode" in data else current.get("collect_mode"),
         "alert_duration": data.get("alert_duration", current.get("alert_duration")),
         "alert_severity": data.get("alert_severity", current.get("alert_severity")),
         "updated_at": now(),
     }
     execute(
         "INSERT INTO group_cfg(groupid, enabled, port_spec, interval, protos, exclude_system, sshd_mode,"
-        " alert_duration, alert_severity, updated_at)"
+        " collect_mode, alert_duration, alert_severity, updated_at)"
         " VALUES(:groupid,:enabled,:port_spec,:interval,:protos,:exclude_system,:sshd_mode,"
-        ":alert_duration,:alert_severity,:updated_at)"
+        ":collect_mode,:alert_duration,:alert_severity,:updated_at)"
         " ON CONFLICT(groupid) DO UPDATE SET enabled=excluded.enabled, port_spec=excluded.port_spec,"
         " interval=excluded.interval, protos=excluded.protos, exclude_system=excluded.exclude_system,"
-        " sshd_mode=excluded.sshd_mode, alert_duration=excluded.alert_duration,"
-        " alert_severity=excluded.alert_severity, updated_at=excluded.updated_at",
+        " sshd_mode=excluded.sshd_mode, collect_mode=excluded.collect_mode,"
+        " alert_duration=excluded.alert_duration, alert_severity=excluded.alert_severity,"
+        " updated_at=excluded.updated_at",
         merged,
     )
 
@@ -481,7 +493,7 @@ def remove_scope_host(hostid: str) -> None:
 
 HOST_CFG_FIELDS = (
     "hostid", "host", "ip", "enabled", "port_spec", "interval", "protos", "exclude_system",
-    "sshd_mode", "alert_duration", "alert_severity", "source", "env", "updated_at",
+    "sshd_mode", "collect_mode", "alert_duration", "alert_severity", "source", "env", "updated_at",
 )
 
 
@@ -529,6 +541,7 @@ def save_host_cfg(hostid: str, data: dict[str, Any]) -> dict:
         "protos": data.get("protos", current.get("protos")),
         "exclude_system": data.get("exclude_system", current.get("exclude_system")),
         "sshd_mode": data.get("sshd_mode", current.get("sshd_mode")),
+        "collect_mode": data["collect_mode"] if "collect_mode" in data else current.get("collect_mode"),
         "alert_duration": data.get("alert_duration", current.get("alert_duration")),
         "alert_severity": data.get("alert_severity", current.get("alert_severity")),
         "source": source,
@@ -537,21 +550,22 @@ def save_host_cfg(hostid: str, data: dict[str, Any]) -> dict:
     }
     execute(
         "INSERT INTO host_cfg(hostid, host, ip, enabled, port_spec, interval, protos, exclude_system,"
-        " sshd_mode, alert_duration, alert_severity, source, env, updated_at)"
+        " sshd_mode, collect_mode, alert_duration, alert_severity, source, env, updated_at)"
         " VALUES(:hostid,:host,:ip,:enabled,:port_spec,:interval,:protos,:exclude_system,"
-        ":sshd_mode,:alert_duration,:alert_severity,:source,:env,:updated_at)"
+        ":sshd_mode,:collect_mode,:alert_duration,:alert_severity,:source,:env,:updated_at)"
         " ON CONFLICT(hostid) DO UPDATE SET host=excluded.host, ip=excluded.ip, enabled=excluded.enabled,"
         " port_spec=excluded.port_spec, interval=excluded.interval, protos=excluded.protos,"
         " exclude_system=excluded.exclude_system, sshd_mode=excluded.sshd_mode,"
-        " alert_duration=excluded.alert_duration, alert_severity=excluded.alert_severity,"
-        " source=excluded.source, env=excluded.env, updated_at=excluded.updated_at",
+        " collect_mode=excluded.collect_mode, alert_duration=excluded.alert_duration,"
+        " alert_severity=excluded.alert_severity, source=excluded.source, env=excluded.env,"
+        " updated_at=excluded.updated_at",
         merged,
     )
     return merged
 
 
 CFG_FIELDS = ("port_spec", "interval", "protos", "exclude_system", "sshd_mode",
-              "alert_duration", "alert_severity", "enabled")
+              "collect_mode", "alert_duration", "alert_severity", "enabled")
 CFG_INT_FIELDS = {"interval", "exclude_system", "alert_duration", "alert_severity", "enabled"}
 
 
@@ -568,6 +582,7 @@ def effective_cfg(hostid: str, groupids: list[str]) -> dict[str, Any]:
         "protos": settings["protos"],
         "exclude_system": int(settings["exclude_system"]),
         "sshd_mode": settings["sshd_mode"],
+        "collect_mode": settings.get("collect_mode", "hybrid") or "hybrid",
         "alert_duration": int(settings["alert_duration"]),
         "alert_severity": int(settings["alert_severity"]),
         "scan_mode": settings.get("scan_mode", "gentle"),
@@ -770,7 +785,7 @@ def save_layout(scope: str, payload: dict) -> None:
 
 
 def set_host_state(hostid: str, reachable: bool, open_ports: int, abnormal: int, warning: int,
-                   message: str = "", touch_scan: bool = True) -> None:
+                   message: str = "", touch_scan: bool = True, discovery: str | None = None) -> None:
     """更新主机汇总；touch_scan=False 用于单端口重测，只改计数，不动 last_scan。
 
     last_scan 是调度器判断整机周期是否到期的依据，单端口重测不能推迟它。
@@ -779,21 +794,23 @@ def set_host_state(hostid: str, reachable: bool, open_ports: int, abnormal: int,
     if touch_scan:
         execute(
             "INSERT INTO host_state(hostid, reachable, last_scan, last_ok, open_ports, abnormal_ports,"
-            " warning_ports, message) VALUES(?,?,?,?,?,?,?,?)"
+            " warning_ports, message, discovery) VALUES(?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(hostid) DO UPDATE SET reachable=excluded.reachable, last_scan=excluded.last_scan,"
             " last_ok=CASE WHEN excluded.reachable=1 THEN excluded.last_scan ELSE host_state.last_ok END,"
             " open_ports=excluded.open_ports, abnormal_ports=excluded.abnormal_ports,"
-            " warning_ports=excluded.warning_ports, message=excluded.message",
-            (hostid, 1 if reachable else 0, ts, ts, open_ports, abnormal, warning, message),
+            " warning_ports=excluded.warning_ports, message=excluded.message,"
+            " discovery=COALESCE(excluded.discovery, host_state.discovery)",
+            (hostid, 1 if reachable else 0, ts, ts, open_ports, abnormal, warning, message, discovery),
         )
         return
     execute(
         "INSERT INTO host_state(hostid, reachable, last_scan, last_ok, open_ports, abnormal_ports,"
-        " warning_ports, message) VALUES(?,?,NULL,NULL,?,?,?,?)"
+        " warning_ports, message, discovery) VALUES(?,?,NULL,NULL,?,?,?,?,?)"
         " ON CONFLICT(hostid) DO UPDATE SET reachable=excluded.reachable,"
         " open_ports=excluded.open_ports, abnormal_ports=excluded.abnormal_ports,"
-        " warning_ports=excluded.warning_ports, message=excluded.message",
-        (hostid, 1 if reachable else 0, open_ports, abnormal, warning, message),
+        " warning_ports=excluded.warning_ports, message=excluded.message,"
+        " discovery=COALESCE(excluded.discovery, host_state.discovery)",
+        (hostid, 1 if reachable else 0, open_ports, abnormal, warning, message, discovery),
     )
 
 

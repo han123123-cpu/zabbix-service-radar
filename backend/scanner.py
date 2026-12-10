@@ -202,6 +202,19 @@ async def _zbx_agent_key(host: str, key: str, timeout: float, protocol: str = "a
     return await _zbx_agent_key_legacy(host, key, timeout)
 
 
+async def probe_zabbix_enhanced_script(host: str, timeout: float = 1.5) -> bool | None:
+    """只读检测被动 Agent 主机是否已安装采集脚本（存在 /var/lib/zabbix-port-info/ports.json）。
+
+    返回 True=已安装，False=确认未安装，None=不可直连探测（如 Proxy 隔离或单向主动主机）。
+    """
+    val = await _zbx_agent_key(host, "vfs.file.exists[/var/lib/zabbix-port-info/ports.json]", timeout)
+    if val == "1":
+        return True
+    if val == "0":
+        return False
+    return None
+
+
 async def _fingerprint_zabbix_agent(host: str, timeout: float) -> dict[str, Any] | None:
     """只读采集 Agent 基础信息（不执行命令、不改配置；自动兼容 5.x/6.x/7.0）。"""
     per_key_timeout = min(timeout, 1.0)
@@ -1522,6 +1535,284 @@ def _is_loopback_only(addrs: list[str]) -> bool:
     return bool(addrs) and all(_is_loopback(a) for a in addrs)
 
 
+def _parse_proc_net_or_json(text: str, ipv6: bool = False, states: set[str] | None = None) -> dict[int, set[str]]:
+    """同时兼容原始 ``/proc/net/*`` 文本与 Zabbix 预处理生成的 ``[{"port":80,"bind":"0.0.0.0"}]`` JSON。"""
+    s = (text or "").strip()
+    if not s:
+        return {}
+    if s.startswith("["):
+        try:
+            items = json.loads(s)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(items, list):
+            return {}
+        result: dict[int, set[str]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                port = int(item.get("port"))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= port <= 65535:
+                continue
+            bind = str(item.get("bind") or ("::" if ipv6 else "0.0.0.0")).strip()
+            result.setdefault(port, set()).add(bind)
+        return result
+    return _parse_proc_net(s, ipv6=ipv6, states=states)
+
+
+def parse_proc_net_inventory(
+    tcp4: str = "",
+    tcp6: str = "",
+    udp4: str = "",
+    udp6: str = "",
+) -> dict[str, dict[int, list[str]]]:
+    """解析 Linux ``/proc/net/{tcp,tcp6,udp,udp6}`` 原文或 Zabbix 预处理 JSON 为统一端口清单。
+
+    同时供被动 Agent 直连零扫与 Zabbix 原生模板上报复用。
+    """
+    tcp_map: dict[int, set[str]] = {}
+    if isinstance(tcp4, str) and tcp4:
+        for port, addrs in _parse_proc_net_or_json(tcp4, ipv6=False, states={"0A"}).items():
+            tcp_map.setdefault(port, set()).update(addrs)
+    if isinstance(tcp6, str) and tcp6:
+        for port, addrs in _parse_proc_net_or_json(tcp6, ipv6=True, states={"0A"}).items():
+            tcp_map.setdefault(port, set()).update(addrs)
+
+    udp_map: dict[int, set[str]] = {}
+    if isinstance(udp4, str) and udp4:
+        for port, addrs in _parse_proc_net_or_json(udp4, ipv6=False, states={"07"}).items():
+            udp_map.setdefault(port, set()).update(addrs)
+    if isinstance(udp6, str) and udp6:
+        for port, addrs in _parse_proc_net_or_json(udp6, ipv6=True, states={"07"}).items():
+            udp_map.setdefault(port, set()).update(addrs)
+
+    return {
+        "tcp": {p: sorted(addrs) for p, addrs in sorted(tcp_map.items())},
+        "udp": {p: sorted(addrs) for p, addrs in sorted(udp_map.items())},
+    }
+
+
+_RPM_ARCH_TAIL_RE = re.compile(
+    r"\.(?:x86_64|aarch64|noarch|i686|i386|armv7hl|loongarch64|riscv64|ppc64le|s390x)$",
+    re.I,
+)
+_RPM_PKG_RE = re.compile(r"^([a-z0-9][a-z0-9.+_-]*?)-((?:\d+:)?\d[a-z0-9._:+~-]*)$", re.I)
+
+
+def _strip_pkg_version(raw: str) -> str:
+    """去掉包管理器 epoch 前缀（如 1:9.6p1-...）与 rpm 末尾架构后缀。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = _RPM_ARCH_TAIL_RE.sub("", text)
+    if ":" in text:
+        head, tail = text.split(":", 1)
+        if head.isdigit() and tail:
+            text = tail
+    return text.strip()
+
+
+def parse_zabbix_packages(raw_json: str = "", raw_text: str = "") -> dict[str, str]:
+    """解析 Zabbix 原生 ``system.sw.packages.get`` (6.4/7.0 JSON) 或 ``system.sw.packages`` (6.0/7.0 文本)。
+
+    返回 ``{小写包名: 清洗后版本号}``；同时存在时优先保留结构化 JSON 结果。
+    """
+    pkgs: dict[str, str] = {}
+
+    if raw_json and raw_json.strip():
+        try:
+            data = json.loads(raw_json)
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip().lower()
+                    ver = _strip_pkg_version(str(item.get("version") or ""))
+                    if name and ver and name not in pkgs:
+                        pkgs[name] = ver
+        except (ValueError, TypeError):
+            pass
+
+    if raw_text and raw_text.strip():
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            mgr = ""
+            m_mgr = re.match(r"^\[([a-z0-9_-]+)\]\s*(.*)$", line, re.I)
+            if m_mgr:
+                mgr = m_mgr.group(1).lower()
+                line = m_mgr.group(2).strip()
+            if not line:
+                continue
+            for token in line.split(","):
+                entry = token.strip()
+                if not entry:
+                    continue
+                name = ""
+                ver = ""
+                if " " in entry and mgr in ("dpkg", "pacman", "apk", ""):
+                    parts = entry.split()
+                    if len(parts) >= 2 and re.match(r"^(?:\d+:)?\d", parts[1]):
+                        name = parts[0].split(":", 1)[0].lower()
+                        ver = _strip_pkg_version(parts[1])
+                if not name and mgr != "dpkg":
+                    cleaned = _RPM_ARCH_TAIL_RE.sub("", entry)
+                    m_rpm = _RPM_PKG_RE.match(cleaned)
+                    if m_rpm:
+                        name = m_rpm.group(1).lower()
+                        ver = _strip_pkg_version(m_rpm.group(2))
+                if name and ver and not pkgs.get(name):
+                    pkgs[name] = ver
+                elif not name and re.fullmatch(r"[a-z0-9][a-z0-9.+_-]*(?::[a-z0-9_-]+)?", entry, re.I):
+                    # Zabbix 6.0/7.0 的 dpkg system.sw.packages 默认仅返回包名（无版本号），仍记录包存在用于识别服务类型
+                    bare = entry.split(":", 1)[0].lower()
+                    pkgs.setdefault(bare, "")
+
+    return pkgs
+
+
+# (proto, port) -> 候选规则列表: (包名前缀或精确名集合, 标准化服务名, 协议名)
+_PORT_PKG_RULES: dict[tuple[str, int], tuple[tuple[tuple[str, ...], str, str], ...]] = {
+    ("tcp", 21): (
+        (("vsftpd",), "vsftpd", "FTP"),
+        (("proftpd", "proftpd-basic", "proftpd-core"), "ProFTPD", "FTP"),
+    ),
+    ("tcp", 22): (
+        (("openssh-server", "openssh"), "OpenSSH", "SSH-2.0"),
+    ),
+    ("tcp", 25): (
+        (("postfix",), "Postfix", "SMTP"),
+        (("exim4", "exim4-daemon-light", "exim4-daemon-heavy", "exim"), "Exim", "SMTP"),
+        (("sendmail",), "Sendmail", "SMTP"),
+    ),
+    ("tcp", 53): (
+        (("bind9", "bind"), "BIND", "DNS"),
+        (("dnsmasq",), "dnsmasq", "DNS"),
+        (("unbound",), "Unbound", "DNS"),
+    ),
+    ("udp", 53): (
+        (("bind9", "bind"), "BIND", "DNS"),
+        (("dnsmasq",), "dnsmasq", "DNS"),
+        (("unbound",), "Unbound", "DNS"),
+    ),
+    ("tcp", 80): (
+        (("openresty",), "OpenResty", "HTTP"),
+        (("nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras"), "nginx", "HTTP"),
+        (("apache2", "httpd"), "Apache httpd", "HTTP"),
+        (("haproxy",), "HAProxy", "HTTP"),
+        (("caddy",), "Caddy", "HTTP"),
+    ),
+    ("udp", 123): (
+        (("chrony",), "chrony", "NTP"),
+        (("ntp", "ntpsec"), "NTP", "NTP"),
+    ),
+    ("udp", 161): (
+        (("snmpd", "net-snmp"), "SNMP", "SNMP"),
+    ),
+    ("tcp", 443): (
+        (("openresty",), "OpenResty", "HTTPS"),
+        (("nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras"), "nginx", "HTTPS"),
+        (("apache2", "httpd"), "Apache httpd", "HTTPS"),
+        (("haproxy",), "HAProxy", "HTTPS"),
+        (("caddy",), "Caddy", "HTTPS"),
+    ),
+    ("tcp", 445): (
+        (("samba",), "Samba", "SMB"),
+    ),
+    ("tcp", 3000): (
+        (("grafana", "grafana-enterprise"), "Grafana", "HTTP"),
+    ),
+    ("tcp", 3306): (
+        (("mariadb-server", "mariadb-server-core"), "MariaDB", "MySQL"),
+        (("mysql-server", "mysql-community-server", "percona-server-server"), "MySQL", "MySQL"),
+    ),
+    ("tcp", 5432): (
+        (("postgresql", "postgresql-server"), "PostgreSQL", "PostgreSQL"),
+    ),
+    ("tcp", 5672): (
+        (("rabbitmq-server",), "RabbitMQ", "AMQP"),
+    ),
+    ("tcp", 6379): (
+        (("redis-server", "redis"), "Redis", "Redis"),
+    ),
+    ("tcp", 8080): (
+        (("tomcat", "tomcat9", "tomcat10", "tomcat8"), "Apache Tomcat", "HTTP"),
+    ),
+    ("tcp", 9090): (
+        (("prometheus",), "Prometheus", "HTTP"),
+    ),
+    ("tcp", 9200): (
+        (("elasticsearch",), "Elasticsearch", "HTTP"),
+    ),
+    ("tcp", 10050): (
+        (("zabbix-agent2", "zabbix-agent"), "Zabbix Agent", "Zabbix"),
+    ),
+    ("tcp", 10051): (
+        (("zabbix-server-mysql", "zabbix-server-pgsql", "zabbix-proxy-mysql", "zabbix-proxy-pgsql", "zabbix-proxy-sqlite3"), "Zabbix Server", "Zabbix"),
+    ),
+    ("tcp", 11211): (
+        (("memcached",), "Memcached", "Memcached"),
+    ),
+    ("tcp", 27017): (
+        (("mongodb-org-server", "mongodb-server", "mongodb"), "MongoDB", "MongoDB"),
+    ),
+}
+
+
+def _match_package_version(packages: dict[str, str], candidates: tuple[str, ...]) -> tuple[bool, str]:
+    """精确匹配包名，并兼容带主版本号后缀的发行版包（如 postgresql-16、mysql-server-8.0）。
+
+    返回 ``(是否命中包, 版本号或空串)``；优先命中带版本号的条目。
+    """
+    matched_no_ver = False
+    for cand in candidates:
+        if cand in packages:
+            if packages[cand]:
+                return True, packages[cand]
+            matched_no_ver = True
+    for cand in candidates:
+        prefix = cand + "-"
+        for pkg_name, ver in packages.items():
+            if pkg_name.startswith(prefix) and re.match(r"^\d", pkg_name[len(prefix):]):
+                if ver:
+                    return True, ver
+                matched_no_ver = True
+    return matched_no_ver, ""
+
+
+def infer_service_from_packages(
+    port: int,
+    proto: str,
+    packages: dict[str, str],
+    *,
+    agent_version: str = "",
+    zbx_server_version: str = "",
+) -> tuple[str, str, str] | None:
+    """结合端口与 Zabbix 原生软件包清单，为无法直连的单向 Active 主机交叉补全服务名与精确版本。"""
+    p = (proto or "tcp").lower()
+    if p == "tcp" and port == ZABBIX_AGENT_PORT and agent_version:
+        return ("Zabbix Agent", agent_version.strip(), "Zabbix")
+    if p == "tcp" and port == 10051 and zbx_server_version:
+        return ("Zabbix Server", zbx_server_version.strip(), "Zabbix")
+    if not packages:
+        return None
+    rules = _PORT_PKG_RULES.get((p, int(port)))
+    if not rules:
+        return None
+    fallback: tuple[str, str, str] | None = None
+    for candidates, svc_name, svc_proto in rules:
+        found, ver = _match_package_version(packages, candidates)
+        if found and ver:
+            return (svc_name, ver, svc_proto)
+        if found and fallback is None:
+            fallback = (svc_name, "", svc_proto)
+    return fallback
+
+
 async def _agent_proc_inventory(host: str, timeout: float = 2.0) -> dict[str, dict[int, list[str]]] | None:
     """利用原生 Zabbix Agent 只读 key（``vfs.file.contents[/proc/net/*]``）零扫发现监听端口。
 
@@ -1545,23 +1836,12 @@ async def _agent_proc_inventory(host: str, timeout: float = 2.0) -> dict[str, di
         _zbx_agent_key(host, "vfs.file.contents[/proc/net/udp6]", per_timeout, protocol=proto),
         return_exceptions=True,
     )
-    tcp_map = _parse_proc_net(t4, ipv6=False, states={"0A"})
-    if isinstance(t6, str) and t6:
-        for port, addrs in _parse_proc_net(t6, ipv6=True, states={"0A"}).items():
-            tcp_map.setdefault(port, set()).update(addrs)
-
-    udp_map: dict[int, set[str]] = {}
-    if isinstance(u4, str) and u4:
-        for port, addrs in _parse_proc_net(u4, ipv6=False, states={"07"}).items():
-            udp_map.setdefault(port, set()).update(addrs)
-    if isinstance(u6, str) and u6:
-        for port, addrs in _parse_proc_net(u6, ipv6=True, states={"07"}).items():
-            udp_map.setdefault(port, set()).update(addrs)
-
-    return {
-        "tcp": {p: sorted(addrs) for p, addrs in sorted(tcp_map.items())},
-        "udp": {p: sorted(addrs) for p, addrs in sorted(udp_map.items())},
-    }
+    return parse_proc_net_inventory(
+        tcp4=t4,
+        tcp6=t6 if isinstance(t6, str) else "",
+        udp4=u4 if isinstance(u4, str) else "",
+        udp6=u6 if isinstance(u6, str) else "",
+    )
 
 
 _KNOWN_ARCHS = (
@@ -1598,10 +1878,17 @@ def parse_uname_info(raw: str) -> dict[str, str]:
 
 
 def parse_os_release(raw: str) -> dict[str, Any]:
-    """解析 ``/etc/os-release`` 内容为结构化键值与常用发行版字段。"""
+    """解析 ``/etc/os-release`` 原文或 Zabbix 预处理 JSON 对象为结构化发行版字段。"""
     text = (raw or "").strip()
     kv: dict[str, str] = {}
-    if text:
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                kv = {str(k).strip(): str(v).strip() for k, v in obj.items() if str(k).strip()}
+        except (ValueError, TypeError):
+            kv = {}
+    if text and not kv:
         for line in text.splitlines():
             s = line.strip()
             if not s or s.startswith("#") or "=" not in s:

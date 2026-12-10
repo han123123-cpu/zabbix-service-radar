@@ -26,6 +26,7 @@ BOOL_FIELDS = {"exclude_system", "enabled", "auto_scan", "auto_enroll", "auto_re
 ENUM_FIELDS = {
     "sshd_mode": ({"separate", "system", "hidden"}, "SSHD 展示方式"),
     "scan_mode": ({"standard", "gentle"}, "扫描模式"),
+    "collect_mode": ({"hybrid", "radar", "zabbix"}, "采集策略"),
 }
 PORT_FIELDS = {"port_spec", "blacklist", "whitelist", "system_ports"}
 # 黑名单/白名单允许留空表示不启用；扫描范围与系统端口清单必须非空。
@@ -62,6 +63,8 @@ def validate_patch(patch: dict, *, context: str = "配置") -> dict:
     cleaned: dict = {}
     for key, value in patch.items():
         if value is None:
+            if key == "collect_mode" and context != "全局配置":
+                cleaned[key] = None
             continue
         if key in INT_RANGES:
             lo, hi, label = INT_RANGES[key]
@@ -90,10 +93,13 @@ def validate_patch(patch: dict, *, context: str = "配置") -> dict:
                 cleaned[key] = ",".join(dict.fromkeys(parts))
         elif key in ENUM_FIELDS:
             allowed, label = ENUM_FIELDS[key]
-            if str(value) not in allowed:
+            sv = str(value).strip()
+            if key == "collect_mode" and sv == "" and context != "全局配置":
+                cleaned[key] = None
+            elif sv not in allowed:
                 errors.append(f"{label}取值不正确")
             else:
-                cleaned[key] = str(value)
+                cleaned[key] = sv
         elif key in PORT_FIELDS:
             text = str(value).strip()
             before = len(errors)

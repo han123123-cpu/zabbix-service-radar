@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import config, scanner, service, store, validation, zabbix_api
 
-app = FastAPI(title="Zabbix 业务服务可视化运维看板", version="1.0.0")
+app = FastAPI(title="Zabbix 业务服务可视化运维看板", version=config.APP_VERSION)
 
 
 @app.exception_handler(ValueError)
@@ -45,11 +45,19 @@ def health():
 
 @app.get("/api/diagnostics")
 def diagnostics():
-    info: dict[str, Any] = {"portal": "ok", "db": str(config.DB_PATH), "zabbix": "ok"}
+    info: dict[str, Any] = {
+        "portal": "ok",
+        "db": str(config.DB_PATH),
+        "zabbix": "ok",
+        "zabbix_frontend": config.ZABBIX_FRONTEND,
+    }
     try:
         info["zabbix_version"] = service.zbx().version()
         info["hosts"] = len(service.zbx().hosts())
         info["groups"] = len(service.zbx().hostgroups())
+        info["proxies"] = len(service.zbx().proxies())
+        tpls = service.zbx().templates_by_names([s["name"] for s in service.ZABBIX_TEMPLATE_SPECS])
+        info["sr_templates_imported"] = len(tpls)
     except Exception as exc:  # noqa: BLE001
         info["zabbix"] = f"error: {exc}"
     return info
@@ -288,11 +296,16 @@ def services_search(
     groupids: str = "",
     proto: str = Query("all", pattern="^(all|tcp|udp)$"),
     status: str = Query("all", pattern="^(all|normal|warning|abnormal|offline)$"),
+    discovery: Annotated[str, Query(pattern="^(all|agent_proc|zabbix_active|network)$")] = "all",
+    proxy: str = "all",
     include_demo: bool = False,
 ):
-    """跨主机服务检索：groupids 为空表示全部在管主机组，否则限定勾选的组。"""
+    """跨主机服务检索：groupids 为空表示全部在管主机组，支持按采集来源与 Proxy 筛选。"""
     ids = [g.strip() for g in groupids.split(",") if g.strip()] or None
-    return service.service_search(q=q, groupids=ids, proto=proto, status=status, include_demo=include_demo)
+    return service.service_search(
+        q=q, groupids=ids, proto=proto, status=status,
+        discovery=discovery, proxy=proxy or "all", include_demo=include_demo,
+    )
 
 
 @app.get("/api/inventory/services")
@@ -301,17 +314,21 @@ def inventory_services(
     state: str = Query("open", pattern="^(open|all)$"),
     only_with_version: bool = False,
     updated_since: str = "",
+    discovery: Annotated[str, Query(pattern="^(all|agent_proc|zabbix_active|network)$")] = "all",
+    proxy: str = "all",
     limit: int = Query(1000, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     include_demo: bool = False,
 ):
-    """漏洞匹配 / CMDB 专用标准化资产清单：支持全量分页、增量同步、版本清洗与 CPE 2.3。"""
+    """漏洞匹配 / CMDB 专用标准化资产清单：支持全量分页、增量同步、来源/Proxy 筛选、版本清洗与 CPE 2.3。"""
     ids = [g.strip() for g in groupids.split(",") if g.strip()] or None
     return service.inventory_services(
         groupids=ids,
         state=state,
         only_with_version=only_with_version,
         updated_since=updated_since or None,
+        discovery=discovery,
+        proxy=proxy or "all",
         limit=limit,
         offset=offset,
         include_demo=include_demo,
@@ -443,7 +460,7 @@ def host_config_save(hostid: str, request: Request, payload: dict = Body(...)):
         raise HTTPException(404, "主机不存在")
     data = {k: v for k, v in payload.items() if k in (
         "port_spec", "interval", "protos", "exclude_system", "sshd_mode",
-        "alert_duration", "alert_severity", "enabled", "ip")}
+        "collect_mode", "alert_duration", "alert_severity", "enabled", "ip")}
     data = validation.validate_patch(data, context="主机配置")
     cfg = store.save_host_cfg(hostid, {**data, "host": host["name"], "ip": data.get("ip", host["ip"]),
                                        "source": "host"})
@@ -478,7 +495,7 @@ def group_config_save(groupid: str, request: Request, payload: dict = Body(...))
         raise HTTPException(404, "主机组不存在")
     data = {k: v for k, v in payload.items() if k in (
         "port_spec", "interval", "protos", "exclude_system", "sshd_mode",
-        "alert_duration", "alert_severity", "enabled")}
+        "collect_mode", "alert_duration", "alert_severity", "enabled")}
     global_patch = {k: v for k, v in payload.items() if k in ("blacklist", "whitelist", "system_ports")}
     # 先整体校验再写库：组字段与全局字段任何一个非法都不落库。
     data = validation.validate_patch(data, context="分组配置")
@@ -505,7 +522,7 @@ def settings_put(request: Request, payload: dict = Body(...)):
     allowed = {
         "port_spec", "auto_scan", "auto_enroll", "interval", "protos", "exclude_system", "sshd_mode", "system_ports",
         "alert_duration", "alert_severity", "warn_rt", "blacklist", "whitelist",
-        "auto_refresh", "refresh_interval", "actor", "scan_mode", "scan_concurrency",
+        "auto_refresh", "refresh_interval", "actor", "scan_mode", "collect_mode", "scan_concurrency",
         "agent_enrich", "zabbix_port_items",
     }
     prev_auto_enroll = str(store.get_settings().get("auto_enroll", "0")).strip() == "1"
@@ -815,3 +832,67 @@ def manage_host_move(hostid: str, request: Request, payload: dict = Body(...)):
                "scope_migrated": was_managed_in_removed,
            }, ensure_ascii=False))
     return {"ok": True, "groupids": groupids, "scope_migrated": was_managed_in_removed}
+
+
+# ------------------------------------------------------------------ Zabbix 采集模板管理与离线脚本下载
+@app.get("/api/zabbix/templates")
+def zabbix_templates_get():
+    """查询 4 份内置采集模板的导入状态、关联主机数，以及主机 Proxy/主被动分布。"""
+    return _zbx_guard(service.zabbix_templates_status)
+
+
+@app.post("/api/zabbix/templates/import")
+def zabbix_templates_import(request: Request, payload: dict | None = Body(default=None)):
+    """一键安全导入或原地更新内置 Zabbix 采集模板（支持自定义 history 保留时长）。"""
+    data = payload or {}
+    keys = data.get("keys")
+    if keys is not None and not isinstance(keys, list):
+        raise HTTPException(400, "keys 必须是数组")
+    history = str(data.get("history") or "1d")
+    return _zbx_guard(service.import_zabbix_templates, keys=keys, history=history, actor=actor_of(request))
+
+
+@app.post("/api/zabbix/templates/link")
+def zabbix_templates_link(request: Request, payload: dict = Body(...)):
+    """批量安全叠加挂接或解绑采集模板（支持 auto_match 按主机主/被动防呆匹配）。"""
+    hostids = payload.get("hostids") or []
+    if not isinstance(hostids, list) or not hostids:
+        raise HTTPException(400, "请至少选择一台主机")
+    return _zbx_guard(
+        service.link_zabbix_templates,
+        key=str(payload.get("key") or ""),
+        hostids=hostids,
+        action=str(payload.get("action") or "link"),
+        auto_match=bool(payload.get("auto_match")),
+        tier=str(payload.get("tier") or "auto"),
+        clear=bool(payload.get("clear")),
+        actor=actor_of(request),
+    )
+
+
+@app.get("/api/zabbix/templates/health")
+def zabbix_templates_health():
+    """巡检所有已关联内置采集模板主机的上报健康度（已上报 / 等待中 / 不支持与报错原因）。"""
+    return _zbx_guard(service.zabbix_templates_health)
+
+
+@app.get("/api/zabbix/templates/{key}/download")
+def zabbix_template_download(key: str, history: str = "1d"):
+    """下载指定内置模板 YAML（供 Zabbix 只读账号环境手动导入）。"""
+    filename, yaml_text = service.render_zabbix_template_yaml(key, history=history)
+    return PlainTextResponse(
+        content=yaml_text,
+        media_type="application/x-yaml; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/agent/installer/linux")
+def agent_installer_download(interval: Annotated[int, Query(ge=1, le=1440)] = 15):
+    """下载单文件离线客户机采集安装脚本 install-linux.sh（可自定义刷新周期）。"""
+    script = service.render_agent_installer_script(interval=interval)
+    return PlainTextResponse(
+        content=script,
+        media_type="text/x-shellscript; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="install-linux.sh"'},
+    )

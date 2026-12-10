@@ -92,16 +92,73 @@ class ZabbixClient:
     def invalidate(self):
         self._cache.clear()
 
+    def version_tuple(self) -> tuple[int, int]:
+        """解析 Zabbix 主次版本号（如 (7, 0) / (6, 0)），缓存 300 秒避免重复匿名探测。"""
+        def _load() -> tuple[int, int]:
+            try:
+                ver = self.version()
+                parts = [int(p) for p in str(ver).split(".")[:2] if p.isdigit()]
+                if len(parts) == 2:
+                    return (parts[0], parts[1])
+            except Exception:  # noqa: BLE001
+                pass
+            return (6, 0)
+        return self._cached("version_tuple", 300, _load)
+
+    def proxies(self, force: bool = False) -> dict[str, str]:
+        """返回 {proxyid: proxy_name}，自动兼容 Zabbix 7.0 (name) 与 6.x (host)。"""
+        if force:
+            self._cache.pop("proxies", None)
+
+        def _load() -> dict[str, str]:
+            major, _ = self.version_tuple()
+            field = "name" if major >= 7 else "host"
+            try:
+                rows = self.call("proxy.get", {"output": ["proxyid", field]}) or []
+            except ZabbixError:
+                return {}
+            out: dict[str, str] = {}
+            for r in rows:
+                pid = str(r.get("proxyid") or "")
+                pname = str(r.get(field) or r.get("name") or r.get("host") or "").strip()
+                if pid and pid != "0":
+                    out[pid] = pname or f"Proxy-{pid}"
+            return out
+
+        return self._cached("proxies", 60, _load)
+
     # ------------------------------------------------------------------ 读取
     def hosts(self, force: bool = False) -> list[dict]:
         if force:
             self._cache.pop("hosts", None)
-        return self._cached("hosts", 15, lambda: self.call("host.get", {
-            "output": ["hostid", "host", "name", "status", "description", "inventory_mode"],
-            "selectInterfaces": ["interfaceid", "ip", "dns", "port", "type", "available", "error"],
-            "selectHostGroups": ["groupid", "name"],
-            "sortfield": "host",
-        }))
+
+        def _load() -> list[dict]:
+            major, _ = self.version_tuple()
+            out_fields = ["hostid", "host", "name", "status", "description", "inventory_mode"]
+            if major >= 7:
+                out_fields.extend(["monitored_by", "proxyid"])
+            else:
+                out_fields.append("proxy_hostid")
+            rows = self.call("host.get", {
+                "output": out_fields,
+                "selectInterfaces": ["interfaceid", "ip", "dns", "port", "type", "available", "error"],
+                "selectHostGroups": ["groupid", "name"],
+                "selectParentTemplates": ["templateid", "name", "host"],
+                "sortfield": "host",
+            }) or []
+            proxy_map = self.proxies(force=force)
+            for h in rows:
+                if major >= 7:
+                    monitored_by = str(h.get("monitored_by") or "0")
+                    pid = str(h.get("proxyid") or "") if monitored_by == "1" else ""
+                else:
+                    raw_pid = str(h.get("proxy_hostid") or "")
+                    pid = raw_pid if raw_pid and raw_pid != "0" else ""
+                h["proxy_id"] = pid
+                h["proxy_name"] = proxy_map.get(pid, f"Proxy-{pid}" if pid else "")
+            return rows
+
+        return self._cached("hosts", 15, _load)
 
     def hostgroups(self, force: bool = False) -> list[dict]:
         if force:
@@ -320,4 +377,55 @@ class ZabbixClient:
 
     def delete_host(self, hostid: str) -> None:
         self.call("host.delete", [hostid])
+        self.invalidate()
+
+    # ------------------------------------------------------------------ 采集模板管理（兼容 Zabbix 6.0 / 7.0）
+    def templates_by_names(self, names: Iterable[str]) -> list[dict]:
+        name_list = [str(n) for n in names if str(n)]
+        if not name_list:
+            return []
+        return self.call("template.get", {
+            "output": ["templateid", "host", "name"],
+            "filter": {"host": name_list},
+            "selectHosts": ["hostid", "name"],
+        }) or []
+
+    def import_template_yaml(self, yaml_source: str) -> bool:
+        """安全导入或原地更新模板（绝不开启 deleteMissing，不删任何已有配置）。"""
+        major, minor = self.version_tuple()
+        group_rule_key = "template_groups" if (major > 6 or (major == 6 and minor >= 2)) else "groups"
+        rules = {
+            group_rule_key: {"createMissing": True, "updateExisting": False},
+            "templates": {"createMissing": True, "updateExisting": True},
+            "items": {"createMissing": True, "updateExisting": True},
+        }
+        res = self.call("configuration.import", {
+            "format": "yaml",
+            "source": yaml_source,
+            "rules": rules,
+        })
+        self.invalidate()
+        return bool(res)
+
+    def link_template_hosts(self, templateid: str, hostids: Iterable[str]) -> None:
+        """只追加关联模板（host.massadd），绝不覆盖主机原有模板。"""
+        ids = [{"hostid": str(h)} for h in hostids if str(h)]
+        if not ids:
+            return
+        self.call("host.massadd", {
+            "hosts": ids,
+            "templates": [{"templateid": str(templateid)}],
+        })
+        self.invalidate()
+
+    def unlink_template_hosts(self, templateid: str, hostids: Iterable[str], clear: bool = False) -> None:
+        """安全解除模板关联（clear=True 时同步清理该模板继承的监控项）。"""
+        ids = [str(h) for h in hostids if str(h)]
+        if not ids:
+            return
+        key = "templateids_clear" if clear else "templateids"
+        self.call("host.massremove", {
+            "hostids": ids,
+            key: [str(templateid)],
+        })
         self.invalidate()

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Iterable
 
 from . import config, scanner, store
@@ -188,6 +189,9 @@ def host_catalog(force: bool = False, include_demo: bool = False) -> list[dict]:
         state = states.get(host["hostid"], {})
         stat = counts.get(host["hostid"]) or store.blank_counts()
         managed = (host["hostid"] in scoped_ids) if scope_ready else bool(cfg)
+        parent_tpls = host.get("parentTemplates") or []
+        sr_tpl_keys = _extract_sr_template_keys(parent_tpls)
+        agent_mode = _infer_host_agent_mode(host, parent_tpls)
         result.append({
             "hostid": host["hostid"],
             "host": host["host"],
@@ -196,8 +200,13 @@ def host_catalog(force: bool = False, include_demo: bool = False) -> list[dict]:
             "agent_ip": _agent_ip(host),
             "groups": [{"groupid": g["groupid"], "name": g["name"]} for g in host.get("hostgroups", [])],
             "agent": _agent_status(host),
+            "agent_mode": agent_mode,
+            "proxy_id": str(host.get("proxy_id") or ""),
+            "proxy_name": str(host.get("proxy_name") or ""),
+            "sr_templates": sr_tpl_keys,
             "monitored": str(host.get("status")) == "0",
             "reachable": bool(state.get("reachable")),
+            "discovery": state.get("discovery") or "",
             "last_scan": state.get("last_scan"),
             "open_ports": stat["open"],
             "abnormal_ports": stat["abnormal"],
@@ -224,8 +233,13 @@ def host_catalog(force: bool = False, include_demo: bool = False) -> list[dict]:
                 "agent_ip": d["ip"],
                 "groups": [{"groupid": d["groupid"], "name": d["group_name"]}],
                 "agent": {"code": "online", "label": "Agent 在线"},
+                "agent_mode": "passive",
+                "proxy_id": "",
+                "proxy_name": "",
+                "sr_templates": [],
                 "monitored": True,
                 "reachable": True,
+                "discovery": "demo",
                 "last_scan": None,
                 "open_ports": stat["open"],
                 "abnormal_ports": stat["abnormal"],
@@ -516,20 +530,50 @@ def host_detail(hostid: str) -> dict | None:
     }
 
 
-def service_search(q: str = "", groupids: list[str] | None = None, proto: str = "all",
-                   status: str = "all", include_demo: bool = False) -> dict:
-    """跨主机服务检索：在全部或勾选主机组的在管主机中，按服务名/协议/版本/端口找服务。
+def _match_host_filters(host: dict, discovery: str = "all", proxy: str = "all") -> bool:
+    disc = (discovery or "all").strip().lower()
+    if disc and disc != "all":
+        h_disc = str(host.get("discovery") or "").strip().lower()
+        if disc == "zabbix_active":
+            if h_disc != "zabbix_active":
+                return False
+        elif h_disc != disc:
+            return False
+    px = (proxy or "all").strip()
+    if px and px.lower() != "all":
+        h_pid = str(host.get("proxy_id") or "")
+        h_pname = str(host.get("proxy_name") or "")
+        if px.lower() == "direct":
+            if h_pid or h_pname:
+                return False
+        elif px.lower() == "proxy":
+            if not (h_pid or h_pname):
+                return False
+        elif px != h_pid and px != h_pname:
+            return False
+    return True
 
-    返回扁平服务行（含 IP/主机/组/端口/服务/版本/状态/延迟）与全量状态计数。
-    计数只随范围（groupids）与协议（proto）变化，不随关键字 q 与状态筛选缩水。
+
+def service_search(q: str = "", groupids: list[str] | None = None, proto: str = "all",
+                   status: str = "all", discovery: str = "all", proxy: str = "all",
+                   include_demo: bool = False) -> dict:
+    """跨主机服务检索：在全部或勾选主机组的在管主机中，按服务名/协议/版本/端口/采集来源/Proxy 找服务。
+
+    返回扁平服务行（含 IP/主机/组/端口/服务/版本/状态/延迟/采集来源/Proxy）与全量状态计数。
+    计数只随范围（groupids/discovery/proxy）与协议（proto）变化，不随关键字 q 与状态筛选缩水。
     """
     sel = {str(g) for g in groupids} if groupids else None
     keyword = (q or "").strip().lower()
     base = []
+    proxies_seen: dict[str, str] = {}
     for host in host_catalog(include_demo=include_demo):
         if not host["managed"]:
             continue
         if sel is not None and not ({g["groupid"] for g in host["groups"]} & sel):
+            continue
+        if host.get("proxy_name"):
+            proxies_seen[str(host.get("proxy_id") or host["proxy_name"])] = str(host["proxy_name"])
+        if not _match_host_filters(host, discovery=discovery, proxy=proxy):
             continue
         host_services = store.list_services(host["hostid"])
         for svc in host_services:
@@ -541,6 +585,8 @@ def service_search(q: str = "", groupids: list[str] | None = None, proto: str = 
                 "host_name": host["name"],
                 "ip": host["ip"],
                 "groups": host["groups"],
+                "discovery": host.get("discovery") or "",
+                "proxy_name": host.get("proxy_name") or "",
                 "proto": svc["proto"],
                 "port": int(svc["port"]),
                 "service": svc.get("service") or "",
@@ -560,15 +606,20 @@ def service_search(q: str = "", groupids: list[str] | None = None, proto: str = 
     def match(row: dict) -> bool:
         if not keyword:
             return True
-        haystack = f"{row['service']} {row['protocol']} {row['version']} {row['proto']} {row['port']}".lower()
+        haystack = f"{row['service']} {row['protocol']} {row['version']} {row['proto']} {row['port']} {row['proxy_name']}".lower()
         return keyword in haystack
 
     rows = [r for r in base if match(r) and (status == "all" or r["status"] == status)]
     order = {"abnormal": 0, "offline": 1, "warning": 2, "normal": 3}
     rows.sort(key=lambda r: (order.get(r["status"], 9), r["ip"] or "", r["port"]))
     matched = len(rows)
-    return {"rows": rows[:2000], "matched": matched, "counts": counts,
-            "scope_groups": sorted(sel) if sel else None}
+    return {
+        "rows": rows[:2000],
+        "matched": matched,
+        "counts": counts,
+        "scope_groups": sorted(sel) if sel else None,
+        "proxies": [{"id": pid, "name": pname} for pid, pname in sorted(proxies_seen.items(), key=lambda x: x[1])],
+    }
 
 
 def service_types() -> list[str]:
@@ -616,6 +667,14 @@ _VULN_CPE_MAP: dict[str, tuple[str, str]] = {
     "ollama": ("ollama", "ollama"),
     "service radar": ("service_radar", "service_radar"),
     "bind": ("isc", "bind"),
+    "dnsmasq": ("thekelleys", "dnsmasq"),
+    "unbound": ("nlnetlabs", "unbound"),
+    "openresty": ("openresty", "openresty"),
+    "haproxy": ("haproxy", "haproxy"),
+    "caddy": ("caddyserver", "caddy"),
+    "chrony": ("tuxfamily", "chrony"),
+    "samba": ("samba", "samba"),
+    "sendmail": ("sendmail", "sendmail"),
     "uvicorn": ("encode", "uvicorn"),
 }
 
@@ -750,7 +809,10 @@ def _collect_host_os_from_zabbix_api(hostids: list[str]) -> dict[str, dict[str, 
         val = str(it.get("lastvalue") or "").strip()
         if not val or val.startswith("ZBX_NOTSUPPORTED"):
             continue
-        by_host.setdefault(str(it["hostid"]), {})[str(it["key_"])] = val
+        hid = str(it.get("hostid") or "")
+        if not hid:
+            continue
+        by_host.setdefault(hid, {})[str(it["key_"])] = val
 
     now_ts = store.now()
     result: dict[str, dict[str, Any]] = {}
@@ -777,11 +839,13 @@ def inventory_services(
     state: str = "open",
     only_with_version: bool = False,
     updated_since: str | None = None,
+    discovery: str = "all",
+    proxy: str = "all",
     limit: int = 1000,
     offset: int = 0,
     include_demo: bool = False,
 ) -> dict:
-    """面向漏洞匹配/CMDB 对接的全量标准化服务版本清单（含主机 uname -a、os-release、CPE 2.3）。"""
+    """面向漏洞匹配/CMDB 对接的全量标准化服务版本清单（含主机 uname -a、os-release、CPE 2.3、Proxy 与采集来源）。"""
     since_dt: datetime | None = None
     if updated_since:
         try:
@@ -799,6 +863,8 @@ def inventory_services(
         if scope_ready and not host["managed"]:
             continue
         if sel is not None and not ({g["groupid"] for g in host["groups"]} & sel):
+            continue
+        if not _match_host_filters(host, discovery=discovery, proxy=proxy):
             continue
         target_hosts.append(host)
 
@@ -840,6 +906,8 @@ def inventory_services(
                 "host_name": host["name"],
                 "ip": host["ip"],
                 "groups": host["groups"],
+                "proxy_name": host.get("proxy_name") or "",
+                "discovery": host.get("discovery") or "",
                 "os": host_os,
                 "proto": svc["proto"],
                 "port": int(svc["port"]),
@@ -1020,6 +1088,257 @@ def _reload_config_cache() -> None:
         pass
 
 
+_ZBX_SR_PACKAGES_REGEX = (
+    "^(openssh|nginx|openresty|apache2|httpd|haproxy|caddy|"
+    "mysql|mariadb|percona|postgresql|redis|memcached|mongodb|rabbitmq|elasticsearch|"
+    "bind|dnsmasq|unbound|chrony|ntp|snmp|net-snmp|postfix|exim|sendmail|vsftpd|"
+    "proftpd|samba|tomcat|grafana|prometheus|zabbix)"
+)
+_ZBX_SR_PACKAGES_KEY = f'system.sw.packages["{_ZBX_SR_PACKAGES_REGEX}",all,full]'
+_ZBX_SR_PACKAGES_GET_KEY = f'system.sw.packages.get["{_ZBX_SR_PACKAGES_REGEX}",all]'
+
+_ZBX_ENHANCED_PORTS_FILE_KEY = "vfs.file.contents[/var/lib/zabbix-port-info/ports.json]"
+
+_ZBX_ACTIVE_INVENTORY_KEYS = [
+    _ZBX_ENHANCED_PORTS_FILE_KEY,
+    "biz.ports.info",
+    "vfs.file.contents[/proc/net/tcp]",
+    "vfs.file.contents[/proc/net/tcp6]",
+    "vfs.file.contents[/proc/net/udp]",
+    "vfs.file.contents[/proc/net/udp6]",
+    "vfs.file.contents[/etc/os-release]",
+    "vfs.file.contents[/etc/redhat-release]",
+    "system.uname",
+    "system.sw.os",
+    "system.sw.os[name]",
+    "system.sw.arch",
+    _ZBX_SR_PACKAGES_GET_KEY,
+    "system.sw.packages.get[,all]",
+    "system.sw.packages.get",
+    _ZBX_SR_PACKAGES_KEY,
+    "system.sw.packages",
+    "agent.version",
+    "zabbix[version]",
+]
+
+
+def _collect_host_active_inventory_from_zabbix_api(
+    hostid: str,
+    protos: list[str],
+    blacklist_ports: set[int] | None = None,
+) -> dict[str, Any] | None:
+    """单向 Active / Proxy 隔离主机兜底采集：只读消费 Zabbix 原生 Active 监控项数据。
+
+    要求 Zabbix 侧已挂接原生只读 Active 监控项（如 ``config/zabbix/template_service_radar_native_active.yaml``），
+    不改动目标客户机配置、无需开启 ``system.run``；并结合 ``system.sw.packages(.get)`` 交叉补全端口服务版本。
+    """
+    try:
+        items = zbx().call("item.get", {
+            "hostids": [str(hostid)],
+            "output": ["key_", "lastvalue", "status", "state"],
+            "filter": {"key_": _ZBX_ACTIVE_INVENTORY_KEYS},
+        }) or []
+    except Exception:  # noqa: BLE001
+        return None
+
+    vals: dict[str, str] = {}
+    for item in items:
+        if str(item.get("status", "0")) != "0":
+            continue
+        if str(item.get("state", "0")) != "0":
+            continue
+        key = str(item.get("key_") or "")
+        val = str(item.get("lastvalue") or "").strip()
+        if key and val and key not in vals:
+            vals[key] = val
+
+    enhanced_raw = vals.get(_ZBX_ENHANCED_PORTS_FILE_KEY) or vals.get("biz.ports.info", "")
+    enhanced_ports: list[dict[str, Any]] = []
+    enhanced_os: dict[str, Any] = {}
+    if enhanced_raw.lstrip().startswith("{"):
+        try:
+            parsed_enh = json.loads(enhanced_raw)
+            if isinstance(parsed_enh, dict):
+                if isinstance(parsed_enh.get("ports"), list):
+                    enhanced_ports = [p for p in parsed_enh["ports"] if isinstance(p, dict)]
+                if isinstance(parsed_enh.get("os"), dict):
+                    enhanced_os = {k: v for k, v in parsed_enh["os"].items() if v}
+        except (ValueError, TypeError):
+            enhanced_ports = []
+
+    t4 = vals.get("vfs.file.contents[/proc/net/tcp]", "")
+    t6 = vals.get("vfs.file.contents[/proc/net/tcp6]", "")
+    u4 = vals.get("vfs.file.contents[/proc/net/udp]", "")
+    u6 = vals.get("vfs.file.contents[/proc/net/udp6]", "")
+    if not enhanced_ports and not any(("local_address" in txt or txt.lstrip().startswith("[")) for txt in (t4, t6, u4, u6)):
+        return None
+
+    bl = blacklist_ports or set()
+    wanted_protos = {p.lower() for p in (protos or ["tcp"])}
+    pkg_json = (
+        vals.get(_ZBX_SR_PACKAGES_GET_KEY)
+        or vals.get("system.sw.packages.get[,all]")
+        or vals.get("system.sw.packages.get", "")
+    )
+    pkg_text = vals.get(_ZBX_SR_PACKAGES_KEY) or vals.get("system.sw.packages", "")
+    packages = scanner.parse_zabbix_packages(
+        raw_json=pkg_json,
+        raw_text=pkg_text,
+    )
+    agent_ver = vals.get("agent.version", "")
+    zbx_srv_ver = vals.get("zabbix[version]", "")
+
+    services: list[dict[str, Any]] = []
+    if enhanced_ports:
+        # 优先消费 agent/zabbix_port_info.py 上报的完整进程 + 源码/包版本清单
+        for item in enhanced_ports:
+            proto = str(item.get("proto") or "tcp").lower()
+            try:
+                port = int(item.get("port"))
+            except (TypeError, ValueError):
+                continue
+            if proto not in wanted_protos or not (1 <= port <= 65535):
+                continue
+            if port >= scanner.EPHEMERAL_PORT_START or port in bl:
+                continue
+            if proto == "udp" and port in scanner.WEAK_UDP:
+                continue
+            bind_hint = str(item.get("bind") or item.get("address") or "0.0.0.0").strip()
+            loopback_only = scanner._is_loopback(bind_hint)
+            svc_name = str(item.get("service") or item.get("process") or "").strip() or scanner._hint_service(port, proto)
+            ver = scanner._strip_pkg_version(str(item.get("version") or "").strip())
+            ver_src = str(item.get("source") or item.get("version_source") or "").strip()
+            svc_proto = proto.upper()
+            inferred = scanner.infer_service_from_packages(
+                port, proto, packages, agent_version=agent_ver, zbx_server_version=zbx_srv_ver,
+            )
+            if inferred:
+                if not ver and inferred[1]:
+                    ver = inferred[1]
+                    ver_src = ver_src or "packages"
+                svc_proto = inferred[2]
+            if not ver and loopback_only:
+                ver = f"仅本机监听 ({bind_hint})"
+            proc_name = str(item.get("process") or "").strip()
+            container_id = str(item.get("container") or "").strip()
+            tags = [f"仅本机监听 {bind_hint}" if loopback_only else f"监听 {bind_hint}"]
+            if proc_name:
+                tags.append(f"进程 {proc_name}")
+            if ver_src:
+                tags.append(ver_src)
+            if container_id:
+                tags.append(f"容器 {container_id[:12]}")
+            services.append({
+                "port": port,
+                "proto": proto,
+                "state": "open",
+                "rt_ms": None,
+                "service": svc_name,
+                "version": ver,
+                "detail": f"Zabbix 增强上报（{' · '.join(tags)}）",
+                "protocol": svc_proto,
+            })
+    else:
+        inv = scanner.parse_proc_net_inventory(tcp4=t4, tcp6=t6, udp4=u4, udp6=u6)
+        if "tcp" in wanted_protos:
+            for port, addrs in sorted(inv["tcp"].items()):
+                if port >= scanner.EPHEMERAL_PORT_START or port in bl:
+                    continue
+                loopback_only = scanner._is_loopback_only(addrs)
+                bind_hint = addrs[0] if addrs else "0.0.0.0"
+                inferred = scanner.infer_service_from_packages(
+                    port, "tcp", packages, agent_version=agent_ver, zbx_server_version=zbx_srv_ver,
+                )
+                if inferred:
+                    svc_name, ver, svc_proto = inferred
+                    detail = (
+                        f"Zabbix Active 上报（仅本机监听 {bind_hint} · 软件包匹配）"
+                        if loopback_only else f"Zabbix Active 上报（监听 {bind_hint} · 软件包匹配）"
+                    )
+                else:
+                    svc_name = scanner._hint_service(port, "tcp")
+                    svc_proto = "TCP"
+                    ver = f"仅本机监听 ({bind_hint})" if loopback_only else ""
+                    detail = (
+                        f"Zabbix Active 上报（仅本机监听 {bind_hint}）"
+                        if loopback_only else f"Zabbix Active 上报（监听 {bind_hint}）"
+                    )
+                services.append({
+                    "port": port,
+                    "proto": "tcp",
+                    "state": "open",
+                    "rt_ms": None,
+                    "service": svc_name,
+                    "version": ver,
+                    "detail": detail,
+                    "protocol": svc_proto,
+                })
+
+        if "udp" in wanted_protos:
+            for port, addrs in sorted(inv["udp"].items()):
+                if port >= scanner.EPHEMERAL_PORT_START or port in bl or port in scanner.WEAK_UDP:
+                    continue
+                loopback_only = scanner._is_loopback_only(addrs)
+                bind_hint = addrs[0] if addrs else "0.0.0.0"
+                inferred = scanner.infer_service_from_packages(
+                    port, "udp", packages, agent_version=agent_ver, zbx_server_version=zbx_srv_ver,
+                )
+                if inferred:
+                    svc_name, ver, svc_proto = inferred
+                    detail = (
+                        f"Zabbix Active 上报（仅本机监听 {bind_hint} · 软件包匹配）"
+                        if loopback_only else f"Zabbix Active 上报（监听 {bind_hint} · 软件包匹配）"
+                    )
+                else:
+                    svc_name = scanner._hint_service(port, "udp")
+                    svc_proto = "UDP"
+                    ver = f"仅本机监听 ({bind_hint})" if loopback_only else ""
+                    detail = (
+                        f"Zabbix Active 上报（仅本机监听 {bind_hint}）"
+                        if loopback_only else f"Zabbix Active 上报（监听 {bind_hint}）"
+                    )
+                services.append({
+                    "port": port,
+                    "proto": "udp",
+                    "state": "open",
+                    "rt_ms": None,
+                    "service": svc_name,
+                    "version": ver,
+                    "detail": detail,
+                    "protocol": svc_proto,
+                })
+
+    if not services:
+        return None
+
+    os_info: dict[str, Any] = dict(enhanced_os)
+    uname_raw = vals.get("system.uname") or vals.get("system.sw.os") or ""
+    if uname_raw and not os_info.get("uname"):
+        os_info.update(scanner.parse_uname_info(uname_raw))
+    if vals.get("system.sw.arch") and not os_info.get("arch"):
+        os_info["arch"] = vals["system.sw.arch"]
+    os_rel_raw = vals.get("vfs.file.contents[/etc/os-release]", "")
+    if os_rel_raw:
+        os_info.update(scanner.parse_os_release(os_rel_raw))
+    elif vals.get("vfs.file.contents[/etc/redhat-release]"):
+        rh = vals["vfs.file.contents[/etc/redhat-release]"].splitlines()[0].strip()
+        os_info.setdefault("pretty_name", rh)
+        os_info.setdefault("name", rh)
+    elif vals.get("system.sw.os[name]"):
+        os_info.setdefault("pretty_name", vals["system.sw.os[name]"])
+        os_info.setdefault("name", vals["system.sw.os[name]"])
+    if os_info:
+        os_info["source"] = "zabbix_active"
+
+    return {
+        "reachable": True,
+        "aborted": False,
+        "discovery": "zabbix_active",
+        "services": services,
+        "os_info": os_info or None,
+    }
+
+
 def run_scan(hostid: str, actor: str = "system", triggered_by: str = "manual",
              only_ports: Iterable[int] | None = None,
              only_protos: Iterable[str] | None = None) -> dict:
@@ -1055,11 +1374,13 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
     groupids = [g["groupid"] for g in host["groups"]]
     cfg = store.effective_cfg(hostid, groupids)
     settings = store.get_settings()
+    collect_mode = str(cfg.get("collect_mode") or settings.get("collect_mode") or "hybrid").strip().lower()
+    if collect_mode not in ("hybrid", "radar", "zabbix"):
+        collect_mode = "hybrid"
     ip = host["ip"]
-    if not ip:
-        return {"ok": False, "message": "主机未配置 IP，无法探测", "hostid": hostid}
-
     single_port = bool(only_ports)
+    if not ip and not (collect_mode in ("zabbix", "hybrid") and not single_port):
+        return {"ok": False, "message": "主机未配置 IP，无法探测", "hostid": hostid}
     default_protos = [p.strip() for p in str(cfg["protos"]).split(",") if p.strip() in ("tcp", "udp")]
     if single_port:
         try:
@@ -1098,48 +1419,72 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
     agent_host = (host.get("agent_ip") or ip) if _agent_enrich_enabled(settings) else None
     blacklist_ports = set(scanner.parse_ports(settings.get("blacklist", "")))
     agent_discovery_host = host.get("agent_ip") or ip
-    try:
-        probe_ip = ip
-        if (
-            single_port
-            and scanner._is_loopback(ip)
-            and config.PORT in ports
-            and config.HOST not in ("", "0.0.0.0", "::", "127.0.0.1", "localhost", "::1")
-        ):
-            probe_ip = config.HOST
-        outcome = asyncio.run(scanner.scan_host(
-            probe_ip, ports, protos, concurrency=concurrency, jitter_ms=jitter_ms,
-            agent_host=agent_host,
-            detect_proxy=not single_port,
-            restrict_udp=not single_port,
-            use_agent_discovery=not single_port,
-            agent_discovery_host=agent_discovery_host,
-            blacklist=blacklist_ports,
-        ))
-    except Exception as exc:  # noqa: BLE001
-        store.add_scan_log(hostid, host["name"], int((time.time() - started) * 1000), len(ports), 0,
-                           triggered_by, actor, False, str(exc))
-        # 单端口重测异常不代表整机不可达，更不能用它刷新 last_scan 或清空整机计数
-        if not single_port:
-            store.set_host_state(hostid, False, 0, 0, 0, f"扫描异常: {exc}")
-        return {"ok": False, "message": f"扫描失败: {exc}", "hostid": hostid}
 
-    if outcome.get("aborted"):
-        reason = str(outcome.get("abort_reason") or "检测到异常代理响应，已中止本次扫描")
-        duration = int((time.time() - started) * 1000)
-        store.add_scan_log(hostid, host["name"], duration, len(ports), 0, triggered_by, actor, False, reason)
-        if triggered_by == "manual":
-            store.add_audit(actor, "扫描熔断", host["name"], reason, "")
-        return {
-            "ok": False,
-            "aborted": True,
-            "hostid": hostid,
-            "host": host["name"],
-            "ip": ip,
-            "duration_ms": duration,
-            "total_ports": len(ports),
-            "message": reason,
-        }
+    outcome: dict[str, Any] | None = None
+    if collect_mode in ("zabbix", "hybrid") and not single_port:
+        # 优先检测并只读消费 Zabbix 数据库中的采集结果：
+        # 1) 优先使用增强采集脚本（ports.json）；
+        # 2) 无增强脚本时使用普通原生模板（/proc/net/* + 软件包）兜底；
+        # 只要任一有数据，Service Radar 仅做展示与本地 SQLite 缓存，绝不对目标主机发起扫描。
+        outcome = _collect_host_active_inventory_from_zabbix_api(hostid, protos, blacklist_ports)
+        if not outcome and collect_mode == "zabbix":
+            duration = int((time.time() - started) * 1000)
+            msg = "当前为「仅 Zabbix 模板（零发包）」模式，尚未在 Zabbix 数据库中获取到该主机的模板采集数据（请先在「资产管理 → Zabbix 模板」导入并自动挂主机）"
+            store.add_scan_log(hostid, host["name"], duration, 0, 0, triggered_by, actor, False, msg)
+            if triggered_by == "manual":
+                store.add_audit(actor, "手动扫描", host["name"], msg, "")
+            return {"ok": False, "hostid": hostid, "host": host["name"], "ip": ip,
+                    "collect_mode": collect_mode, "duration_ms": duration, "message": msg}
+        if not outcome and not ip:
+            duration = int((time.time() - started) * 1000)
+            msg = "主机未配置 IP，且尚未在 Zabbix 数据库中获取到模板采集数据"
+            store.add_scan_log(hostid, host["name"], duration, 0, 0, triggered_by, actor, False, msg)
+            return {"ok": False, "hostid": hostid, "host": host["name"], "ip": ip,
+                    "collect_mode": collect_mode, "duration_ms": duration, "message": msg}
+
+    if outcome is None:
+        try:
+            probe_ip = ip
+            if (
+                single_port
+                and scanner._is_loopback(ip)
+                and config.PORT in ports
+                and config.HOST not in ("", "0.0.0.0", "::", "127.0.0.1", "localhost", "::1")
+            ):
+                probe_ip = config.HOST
+            outcome = asyncio.run(scanner.scan_host(
+                probe_ip, ports, protos, concurrency=concurrency, jitter_ms=jitter_ms,
+                agent_host=agent_host,
+                detect_proxy=not single_port,
+                restrict_udp=not single_port,
+                use_agent_discovery=not single_port,
+                agent_discovery_host=agent_discovery_host,
+                blacklist=blacklist_ports,
+            ))
+        except Exception as exc:  # noqa: BLE001
+            store.add_scan_log(hostid, host["name"], int((time.time() - started) * 1000), len(ports), 0,
+                               triggered_by, actor, False, str(exc))
+            # 单端口重测异常不代表整机不可达，更不能用它刷新 last_scan 或清空整机计数
+            if not single_port:
+                store.set_host_state(hostid, False, 0, 0, 0, f"扫描异常: {exc}")
+            return {"ok": False, "message": f"扫描失败: {exc}", "hostid": hostid}
+
+        if outcome.get("aborted"):
+            reason = str(outcome.get("abort_reason") or "检测到异常代理响应，已中止本次扫描")
+            duration = int((time.time() - started) * 1000)
+            store.add_scan_log(hostid, host["name"], duration, len(ports), 0, triggered_by, actor, False, reason)
+            if triggered_by == "manual":
+                store.add_audit(actor, "扫描熔断", host["name"], reason, "")
+            return {
+                "ok": False,
+                "aborted": True,
+                "hostid": hostid,
+                "host": host["name"],
+                "ip": ip,
+                "duration_ms": duration,
+                "total_ports": len(ports),
+                "message": reason,
+            }
 
     # 若 10050 开放但直连未拿到 Agent 版本，零接触复用 Zabbix Server 已有监控项数据补齐
     _enrich_agent_from_zabbix_api(hostid, outcome.get("services") or [])
@@ -1149,7 +1494,7 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
         os_info = outcome.get("os_info")
         if isinstance(os_info, dict) and (os_info.get("uname") or os_info.get("pretty_name") or os_info.get("os_release")):
             store.set_host_os_info(hostid, {**os_info, "collected_at": store.now()})
-        else:
+        elif str(outcome.get("discovery") or "") != "zabbix_active":
             api_os = _collect_host_os_from_zabbix_api([hostid]).get(str(hostid))
             if api_os:
                 store.set_host_os_info(hostid, api_os)
@@ -1158,7 +1503,8 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
     existing = {f"{s['proto']}:{s['port']}": s for s in store.list_services(hostid)}
     allowed = {f"{proto}:{port}" for proto in protos for port in ports}
     write_zabbix_items = _zabbix_port_items_enabled(settings)
-    if not single_port and discovery != "agent_proc" and not allowed and existing:
+    full_discovery = discovery in ("agent_proc", "zabbix_active")
+    if not single_port and not full_discovery and not allowed and existing:
         # 端口范围/黑白名单配置异常导致 0 个可扫端口时，保留既有服务卡，
         # 绝不把“配置坏了”当成“服务全部下线”清库。
         message = "扫描范围解析为 0 个端口，已保留既有服务；请检查端口范围与黑白名单配置"
@@ -1169,8 +1515,8 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
         for key in list(existing):
             proto, port_text = key.split(":")
             port_num = int(port_text)
-            if discovery == "agent_proc":
-                # 原生 Agent 零扫发现全量监听端口：仅清理黑名单或已停用协议的记录，
+            if full_discovery:
+                # 原生 Agent 零扫 / Zabbix Active 上报发现全量监听端口：仅清理黑名单或已停用协议的记录，
                 # 其余消失的端口留给下方失联判定逻辑转为 abnormal。
                 out_of_scope = (proto not in protos) or (port_num in blacklist_ports)
             else:
@@ -1263,7 +1609,7 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
     reachable_flag = outcome["reachable"] if (outcome["reachable"] or not single_port) else host["reachable"]
     # 单端口重测只更新端口计数，不刷新 last_scan：last_scan 是整机周期调度的依据
     store.set_host_state(hostid, reachable_flag, open_count, abnormal_count, warning_count,
-                         touch_scan=not single_port)
+                         touch_scan=not single_port, discovery=discovery if not single_port else None)
 
     # ---- 兼容层：默认不向 Zabbix 写端口 item，Zabbix 只作为主机清单 ----
     message = ""
@@ -1291,6 +1637,8 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
         notes.append("主机不可达")
     if discovery == "agent_proc" and not single_port:
         notes.append("Agent 零扫发现（/proc/net）")
+    elif discovery == "zabbix_active" and not single_port:
+        notes.append("Zabbix Active 原生上报（/proc/net + 软件包匹配）")
     elif truncated:
         notes.append(f"配置 {configured_total} 个端口，实际探测 {len(ports)} 个（单次上限 8000）")
     if single_port:
@@ -1312,16 +1660,18 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
 
     invalidate_overview_cache()
     duration = int((time.time() - started) * 1000)
-    logged_total = len(outcome["services"]) if (discovery == "agent_proc" and not single_port) else len(ports)
+    logged_total = len(outcome["services"]) if (full_discovery and not single_port) else len(ports)
     store.add_scan_log(hostid, host["name"], duration, logged_total, open_count, triggered_by, actor, True, message)
     if triggered_by == "manual":
         if not outcome["reachable"] and not single_port:
             audit_detail = f"探测 {ip} 共 {logged_total} 个端口：主机不可达"
         elif discovery == "agent_proc" and not single_port:
             audit_detail = f"Agent 零扫发现 {ip} 共 {logged_total} 个监听端口，开放 {open_count}，异常 {abnormal_count}"
+        elif discovery == "zabbix_active" and not single_port:
+            audit_detail = f"Zabbix Active 上报 {ip} 共 {logged_total} 个监听端口，开放 {open_count}，异常 {abnormal_count}"
         else:
             audit_detail = f"探测 {ip} 共 {logged_total} 个端口，开放 {open_count}，异常 {abnormal_count}"
-        if truncated and discovery != "agent_proc":
+        if truncated and not full_discovery:
             audit_detail += f"（配置 {configured_total} 个，按 8000 上限截断）"
         if single_port:
             if len(ports) == 1:
@@ -1334,6 +1684,7 @@ def _run_scan_locked(host: dict, hostid: str, actor: str, triggered_by: str,
         "hostid": hostid,
         "host": host["name"],
         "ip": ip,
+        "collect_mode": collect_mode,
         "discovery": discovery,
         "duration_ms": duration,
         "total_ports": logged_total,
@@ -1555,3 +1906,536 @@ def clear_abnormal_services(hostid: str, actor: str = "admin") -> dict:
         suffix = f" 等共 {len(removed)} 个" if len(removed) > 8 else f"（共 {len(removed)} 个）"
         store.add_audit(actor, "清理失联端口", host["name"], f"已移除 {sample}{suffix}", "")
     return {"ok": True, "hostid": hostid, "removed": len(removed), "counts": counts}
+
+
+# --------------------------------------------------------------------- Zabbix 采集模板管理与单文件脚本
+ZABBIX_TEMPLATE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "native_passive",
+        "name": "Service Radar Native Passive Linux",
+        "label": "原生采集（被动式）",
+        "mode": "passive",
+        "tier": "native",
+        "filename": "template_service_radar_native_passive.yaml",
+        "items_count": 6,
+        "needs_agent_script": False,
+        "summary": "通过 Zabbix 被动模式采集监听端口、系统信息与软件包版本",
+    },
+    {
+        "key": "native_active",
+        "name": "Service Radar Native Active Linux",
+        "label": "原生采集（主动式）",
+        "mode": "active",
+        "tier": "native",
+        "filename": "template_service_radar_native_active.yaml",
+        "items_count": 6,
+        "needs_agent_script": False,
+        "summary": "通过 Zabbix 主动模式采集监听端口、系统信息与软件包版本",
+    },
+    {
+        "key": "enhanced_passive",
+        "name": "Service Radar Agent Enhanced Passive Linux",
+        "label": "源码增强采集（被动式）",
+        "mode": "passive",
+        "tier": "enhanced",
+        "filename": "template_service_radar_agent_enhanced_passive.yaml",
+        "items_count": 1,
+        "needs_agent_script": True,
+        "summary": "配合采集脚本，通过被动模式采集端口及源码/二进制版本",
+    },
+    {
+        "key": "enhanced_active",
+        "name": "Service Radar Agent Enhanced Active Linux",
+        "label": "源码增强采集（主动式）",
+        "mode": "active",
+        "tier": "enhanced",
+        "filename": "template_service_radar_agent_enhanced_active.yaml",
+        "items_count": 1,
+        "needs_agent_script": True,
+        "summary": "配合采集脚本，通过主动模式采集端口及源码/二进制版本",
+    },
+)
+_SR_TEMPLATE_NAME_TO_KEY = {s["name"]: s["key"] for s in ZABBIX_TEMPLATE_SPECS}
+_SR_TEMPLATE_BY_KEY = {s["key"]: s for s in ZABBIX_TEMPLATE_SPECS}
+_HISTORY_RE = re.compile(r"^[1-9]\d{0,3}[hHdDwW]$")
+
+
+def _extract_sr_template_keys(parent_templates: list[dict]) -> list[str]:
+    keys: list[str] = []
+    for t in parent_templates or ():
+        name = str(t.get("host") or t.get("name") or "")
+        k = _SR_TEMPLATE_NAME_TO_KEY.get(name)
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _infer_host_agent_mode(host: dict, parent_templates: list[dict]) -> str:
+    """根据主机已挂接的 Zabbix 模板与接口特征，自动判断主机属于主动式（active）还是被动式（passive）。"""
+    names = [str(t.get("name") or t.get("host") or "").lower() for t in (parent_templates or ())]
+    has_active = any("active" in n for n in names)
+    has_passive = any(
+        ("zabbix agent" in n or "native passive" in n or "enhanced passive" in n) and "active" not in n
+        for n in names
+    )
+    if has_active and not has_passive:
+        return "active"
+    if has_passive and not has_active:
+        return "passive"
+    # 同时挂了或未挂标准 Linux 模板时，依据 Agent 接口可用性做温和推断
+    agent_ifaces = [i for i in (host.get("interfaces") or ()) if str(i.get("type")) == "1"]
+    if has_active:
+        return "active"
+    if agent_ifaces:
+        return "passive"
+    return "unknown"
+
+
+def _resolve_repo_asset(*parts: str) -> Path:
+    """兼容源码根目录与单目录离线安装布局（<prefix>/app/... 或 <prefix>/...）。"""
+    for base in (config.PROJECT_DIR, config.PROJECT_DIR.parent):
+        cand = base.joinpath(*parts)
+        if cand.is_file():
+            return cand
+    raise ValueError(f"内置资源文件缺失：{'/'.join(parts)}")
+
+
+def _normalize_history(history: str | None) -> str:
+    text = (history or "1d").strip().lower()
+    if not _HISTORY_RE.match(text):
+        raise ValueError("历史保留时长格式不合法（请使用如 1d、7d、30d、90d、12h）")
+    return text
+
+
+def render_zabbix_template_yaml(key: str, history: str = "1d") -> tuple[str, str]:
+    """读取内置模板 YAML 并按需替换 history 保留时长，返回 (filename, yaml_text)。"""
+    spec = _SR_TEMPLATE_BY_KEY.get((key or "").strip())
+    if not spec:
+        raise ValueError(f"未知的内置模板标识：{key}")
+    hist = _normalize_history(history)
+    path = _resolve_repo_asset("config", "zabbix", spec["filename"])
+    text = path.read_text(encoding="utf-8")
+    # 替换所有监控项的 history 行（不触碰 trends: '0'）
+    text = re.sub(r"^(\s*history:\s*)\S+", rf"\g<1>{hist}", text, flags=re.M)
+    return spec["filename"], text
+
+
+def render_agent_installer_script(interval: int = 15) -> str:
+    """读取单文件离线安装脚本并按需调整默认定时刷新周期（分钟）。"""
+    iv = int(interval)
+    if not (1 <= iv <= 1440):
+        raise ValueError("刷新周期必须在 1–1440 分钟之间")
+    path = _resolve_repo_asset("agent", "install-linux.sh")
+    text = path.read_text(encoding="utf-8")
+    return re.sub(r"^INTERVAL_MIN=\d+", f"INTERVAL_MIN={iv}", text, count=1, flags=re.M)
+
+
+def zabbix_templates_status() -> dict[str, Any]:
+    """查询 4 份内置模板在 Zabbix 中的导入状态、关联主机数，以及全部主机 Proxy/主被动分布。"""
+    client = zbx()
+    existing_raw = client.templates_by_names([s["name"] for s in ZABBIX_TEMPLATE_SPECS])
+    by_name = {str(t.get("host") or t.get("name")): t for t in existing_raw}
+
+    templates_out: list[dict[str, Any]] = []
+    for spec in ZABBIX_TEMPLATE_SPECS:
+        found = by_name.get(spec["name"])
+        linked_hosts = [str(h["hostid"]) for h in (found.get("hosts") or [])] if found else []
+        templates_out.append({
+            **spec,
+            "imported": bool(found),
+            "templateid": str(found["templateid"]) if found else "",
+            "linked_count": len(linked_hosts),
+            "linked_hostids": linked_hosts,
+        })
+
+    catalog = host_catalog(force=True, include_demo=False)
+    proxies_map = client.proxies(force=False)
+    hosts_out = [
+        {
+            "hostid": h["hostid"],
+            "name": h["name"],
+            "ip": h["ip"],
+            "groups": h["groups"],
+            "managed": h["managed"],
+            "proxy_id": h.get("proxy_id") or "",
+            "proxy_name": h.get("proxy_name") or "",
+            "agent_mode": h.get("agent_mode") or "unknown",
+            "discovery": h.get("discovery") or "",
+            "sr_templates": h.get("sr_templates") or [],
+        }
+        for h in catalog
+    ]
+    return {
+        "zabbix_version": client.version(),
+        "templates": templates_out,
+        "proxies": [{"id": pid, "name": pname} for pid, pname in sorted(proxies_map.items(), key=lambda x: x[1])],
+        "hosts": hosts_out,
+    }
+
+
+def import_zabbix_templates(keys: list[str] | None = None, history: str = "1d", actor: str = "admin") -> dict[str, Any]:
+    """一键将指定（或全部）内置采集模板安全导入/原地更新到 Zabbix Server。"""
+    target_keys = [str(k).strip() for k in (keys or []) if str(k).strip()] or [s["key"] for s in ZABBIX_TEMPLATE_SPECS]
+    hist = _normalize_history(history)
+    client = zbx()
+    results: list[dict[str, Any]] = []
+    for key in target_keys:
+        filename, yaml_text = render_zabbix_template_yaml(key, history=hist)
+        spec = _SR_TEMPLATE_BY_KEY[key]
+        try:
+            client.import_template_yaml(yaml_text)
+            results.append({"key": key, "name": spec["name"], "filename": filename, "ok": True})
+        except ZabbixError as exc:
+            err_msg = str(exc)
+            if "permission" in err_msg.lower() or "no permissions" in err_msg.lower() or "not authorized" in err_msg.lower():
+                err_msg = f"当前 Zabbix 账号无模板写入权限（可点击「下载 YAML」手动导入）：{err_msg}"
+            results.append({"key": key, "name": spec["name"], "filename": filename, "ok": False, "error": err_msg})
+
+    succeeded = sum(1 for r in results if r["ok"])
+    failed = len(results) - succeeded
+    invalidate_overview_cache()
+    store.add_audit(
+        actor,
+        "导入 Zabbix 采集模板",
+        f"{succeeded}/{len(results)} 份模板",
+        f"历史保留 {hist} · " + ", ".join(r["key"] for r in results if r["ok"]),
+        "",
+    )
+    return {"ok": failed == 0, "history": hist, "succeeded": succeeded, "failed": failed, "results": results}
+
+
+def _detect_hosts_enhanced_script(hosts: list[dict[str, Any]], client: ZabbixClient) -> dict[str, bool | None]:
+    """检测每台主机是否已安装采集脚本（存在 /var/lib/zabbix-port-info/ports.json）。
+
+    返回 hostid -> True（确认已装脚本）/ False（确认未装脚本）/ None（Proxy 隔离或单向主动且尚无 Zabbix 上报，暂无法判定）。
+    """
+    result: dict[str, bool | None] = {h["hostid"]: None for h in hosts}
+    if not hosts:
+        return result
+
+    # 1. 先查 Zabbix 数据库里是否已有增强监控项状态（零发包，覆盖 Proxy 与单向主动主机）
+    try:
+        items = client.call("item.get", {
+            "hostids": [h["hostid"] for h in hosts],
+            "output": ["hostid", "key_", "status", "state", "lastvalue", "error"],
+            "filter": {"key_": [_ZBX_ENHANCED_PORTS_FILE_KEY, "biz.ports.info"]},
+        }) or []
+    except Exception:  # noqa: BLE001
+        items = []
+
+    for it in items:
+        if str(it.get("status", "0")) != "0":
+            continue
+        hid = str(it.get("hostid") or "")
+        if hid not in result:
+            continue
+        val = str(it.get("lastvalue") or "").strip()
+        st = str(it.get("state", "0"))
+        if st == "0" and val.lstrip().startswith("{"):
+            result[hid] = True
+        elif st != "0" and result[hid] is not True:
+            result[hid] = False
+
+    # 2. 对 Zabbix 尚无定论的被动主机，并发轻量直探 10050 vfs.file.exists（1.5s 超时，纯只读）
+    probe_targets = [
+        h for h in hosts
+        if result.get(h["hostid"]) is None
+        and h.get("agent_mode") != "active"
+        and str(h.get("agent_ip") or h.get("ip") or "").strip()
+    ]
+    if probe_targets:
+        async def _probe_all() -> list[tuple[str, bool | None]]:
+            sem = asyncio.Semaphore(16)
+
+            async def _one(h: dict[str, Any]) -> tuple[str, bool | None]:
+                target_ip = str(h.get("agent_ip") or h.get("ip") or "").strip()
+                async with sem:
+                    try:
+                        found = await scanner.probe_zabbix_enhanced_script(target_ip, timeout=1.5)
+                    except Exception:  # noqa: BLE001
+                        found = None
+                    return h["hostid"], found
+
+            return await asyncio.gather(*[_one(h) for h in probe_targets])
+
+        try:
+            for hid, found in asyncio.run(_probe_all()):
+                if found is not None:
+                    result[hid] = found
+        except Exception:  # noqa: BLE001
+            pass
+
+    return result
+
+
+def link_zabbix_templates(
+    *,
+    key: str = "",
+    hostids: list[str],
+    action: str = "link",
+    auto_match: bool = False,
+    tier: str = "auto",
+    clear: bool = False,
+    actor: str = "admin",
+) -> dict[str, Any]:
+    """批量安全叠加挂接或解绑采集模板。
+
+    当 ``auto_match=True`` 且 ``tier='auto'`` 时：
+    - 挂接：自动识别主机主动/被动模式，优先检测是否装有采集脚本——有脚本挂增强模板，无脚本自动切到原生模板；
+      无法直连探测的首次接入隔离/单向主机同时挂增强+原生，后续检测到无脚本时自动切换为纯原生。
+    - 解绑：自动解除所选主机已关联的全部内置采集模板。
+    """
+    act = (action or "link").strip().lower()
+    if act not in ("link", "unlink"):
+        raise ValueError("action 仅支持 link 或 unlink")
+    clean_ids = [str(h).strip() for h in (hostids or []) if str(h).strip()]
+    if not clean_ids:
+        raise ValueError("请至少选择一台主机")
+
+    client = zbx()
+    existing = {str(t.get("host") or t.get("name")): str(t["templateid"])
+                for t in client.templates_by_names([s["name"] for s in ZABBIX_TEMPLATE_SPECS])}
+    catalog = {h["hostid"]: h for h in host_catalog(force=True, include_demo=False)}
+
+    # 按模板分组待操作主机
+    plan: dict[str, list[str]] = {}
+    cleanup_unlink: dict[str, list[str]] = {}
+    skipped: list[dict[str, str]] = []
+    if auto_match:
+        t_tier = (tier or "auto").strip().lower()
+        if t_tier not in ("auto", "native", "enhanced"):
+            raise ValueError("tier 仅支持 auto、native 或 enhanced")
+        valid_hosts = []
+        for hid in clean_ids:
+            h = catalog.get(hid)
+            if not h:
+                skipped.append({"hostid": hid, "reason": "主机不存在"})
+                continue
+            valid_hosts.append(h)
+
+        if t_tier == "auto":
+            if act == "unlink":
+                for h in valid_hosts:
+                    linked = [k for k in (h.get("sr_templates") or []) if k in _SR_TEMPLATE_BY_KEY]
+                    if not linked:
+                        skipped.append({"hostid": h["hostid"], "reason": "未关联内置模板"})
+                        continue
+                    for tkey in linked:
+                        plan.setdefault(tkey, []).append(h["hostid"])
+            else:
+                script_map = _detect_hosts_enhanced_script(valid_hosts, client)
+                for h in valid_hosts:
+                    hid = h["hostid"]
+                    mode_suffix = "active" if h.get("agent_mode") == "active" else "passive"
+                    enh_key = f"enhanced_{mode_suffix}"
+                    nat_key = f"native_{mode_suffix}"
+                    enh_ok = _SR_TEMPLATE_BY_KEY[enh_key]["name"] in existing
+                    nat_ok = _SR_TEMPLATE_BY_KEY[nat_key]["name"] in existing
+                    has_script = script_map.get(hid)
+                    if has_script is True:
+                        plan.setdefault(enh_key if enh_ok or not nat_ok else nat_key, []).append(hid)
+                    elif has_script is False:
+                        plan.setdefault(nat_key, []).append(hid)
+                        # 明确无脚本时，若此前曾误挂增强模板则顺手清理，避免 Zabbix 出现无效红叉项
+                        if enh_key in (h.get("sr_templates") or []) and enh_ok:
+                            cleanup_unlink.setdefault(enh_key, []).append(hid)
+                    else:
+                        # 无法直连探测的隔离/单向主机：优先同时挂接增强与原生（已导入哪个挂哪个）
+                        if enh_ok:
+                            plan.setdefault(enh_key, []).append(hid)
+                        if nat_ok:
+                            plan.setdefault(nat_key, []).append(hid)
+                        if not enh_ok and not nat_ok:
+                            plan.setdefault(enh_key, []).append(hid)
+        else:
+            active_key = f"{t_tier}_active"
+            passive_key = f"{t_tier}_passive"
+            for h in valid_hosts:
+                hid = h["hostid"]
+                if act == "unlink":
+                    linked = [k for k in (h.get("sr_templates") or []) if k in (active_key, passive_key)]
+                    targets = linked or [active_key if h.get("agent_mode") == "active" else passive_key]
+                    for target_key in targets:
+                        plan.setdefault(target_key, []).append(hid)
+                else:
+                    target_key = active_key if h.get("agent_mode") == "active" else passive_key
+                    plan.setdefault(target_key, []).append(hid)
+    else:
+        if key not in _SR_TEMPLATE_BY_KEY:
+            raise ValueError(f"未知的模板标识：{key}")
+        for hid in clean_ids:
+            if hid not in catalog:
+                skipped.append({"hostid": hid, "reason": "主机不存在"})
+                continue
+            plan.setdefault(key, []).append(hid)
+
+    applied: list[dict[str, Any]] = []
+    for tkey, hids in plan.items():
+        spec = _SR_TEMPLATE_BY_KEY[tkey]
+        tid = existing.get(spec["name"])
+        if not tid:
+            raise ValueError(f"模板「{spec['name']}」尚未导入 Zabbix，请先点击「一键导入 / 更新全部」")
+        if act == "link":
+            client.link_template_hosts(tid, hids)
+        else:
+            client.unlink_template_hosts(tid, hids, clear=bool(clear))
+        applied.append({"key": tkey, "name": spec["name"], "label": spec["label"], "templateid": tid, "hostids": hids, "count": len(hids)})
+
+    # 确认无脚本的主机顺手清理多余的增强模板
+    for tkey, hids in cleanup_unlink.items():
+        tid = existing.get(_SR_TEMPLATE_BY_KEY[tkey]["name"])
+        if tid:
+            try:
+                client.unlink_template_hosts(tid, hids, clear=True)
+            except ZabbixError:
+                pass
+
+    invalidate_overview_cache()
+    touched_hosts = {hid for a in applied for hid in a["hostids"]}
+    total_count = len(touched_hosts)
+    action_label = "关联 Zabbix 采集模板" if act == "link" else "解除 Zabbix 采集模板"
+    detail = "；".join(f"{a['key']} ({a['count']} 台)" for a in applied)
+    if auto_match and act == "link":
+        detail = f"自动匹配（优先增强，无脚本切原生） · {detail}"
+    store.add_audit(actor, action_label, f"{total_count} 台主机", detail, "")
+    return {
+        "ok": True,
+        "action": act,
+        "auto_match": bool(auto_match),
+        "updated": total_count,
+        "applied": applied,
+        "skipped": skipped,
+    }
+
+
+def zabbix_templates_health() -> dict[str, Any]:
+    """检查所有已关联内置采集模板的主机监控项上报健康度（已上报 / 等待中 / 不支持及精确报错）。"""
+    client = zbx()
+    status = zabbix_templates_status()
+    linked_hosts = [h for h in status["hosts"] if h.get("sr_templates")]
+    if not linked_hosts:
+        return {
+            "summary": {"hosts_total": 0, "ok": 0, "pending": 0, "error": 0},
+            "hosts": [],
+        }
+
+    check_keys = [
+        _ZBX_ENHANCED_PORTS_FILE_KEY,
+        "biz.ports.info",
+        "vfs.file.contents[/proc/net/tcp]",
+        "vfs.file.contents[/proc/net/tcp6]",
+        "vfs.file.contents[/proc/net/udp]",
+        "vfs.file.contents[/proc/net/udp6]",
+        "vfs.file.contents[/etc/os-release]",
+        _ZBX_SR_PACKAGES_KEY,
+    ]
+    items = client.call("item.get", {
+        "hostids": [h["hostid"] for h in linked_hosts],
+        "output": ["hostid", "key_", "name", "status", "state", "error", "lastclock", "lastvalue"],
+        "filter": {"key_": check_keys},
+    }) or []
+    by_host: dict[str, list[dict]] = {}
+    for it in items:
+        if str(it.get("status", "0")) != "0":
+            continue
+        by_host.setdefault(str(it["hostid"]), []).append(it)
+
+    rows: list[dict[str, Any]] = []
+    auto_switched: list[dict[str, str]] = []
+    ok_n = pend_n = err_n = 0
+    tpl_ids = {t["key"]: t["templateid"] for t in (status.get("templates") or []) if t.get("imported") and t.get("templateid")}
+    for h in linked_hosts:
+        h_items = by_host.get(h["hostid"], [])
+        # 若隔离/单向主机挂了增强模板，且 Zabbix 明确报 ports.json 文件不存在，则自动切回对应原生模板
+        enh_missing = False
+        for it in h_items:
+            if it.get("key_") == _ZBX_ENHANCED_PORTS_FILE_KEY and str(it.get("state", "0")) != "0":
+                err_low = str(it.get("error") or "").lower()
+                if any(tok in err_low for tok in ("no such file", "cannot open", "cannot obtain", "not found")):
+                    enh_missing = True
+                    break
+        if enh_missing:
+            mode_suffix = "active" if h.get("agent_mode") == "active" else "passive"
+            enh_key = f"enhanced_{mode_suffix}"
+            nat_key = f"native_{mode_suffix}"
+            enh_tid = tpl_ids.get(enh_key)
+            nat_tid = tpl_ids.get(nat_key)
+            if enh_key in (h.get("sr_templates") or []) and enh_tid and nat_tid:
+                try:
+                    if nat_key not in (h.get("sr_templates") or []):
+                        client.link_template_hosts(nat_tid, [h["hostid"]])
+                    client.unlink_template_hosts(enh_tid, [h["hostid"]], clear=True)
+                    auto_switched.append({"hostid": h["hostid"], "name": h["name"], "to": nat_key})
+                    h_items = [it for it in h_items if it.get("key_") != _ZBX_ENHANCED_PORTS_FILE_KEY]
+                    h["sr_templates"] = [k for k in (h.get("sr_templates") or []) if k != enh_key]
+                    if nat_key not in h["sr_templates"]:
+                        h["sr_templates"].append(nat_key)
+                except ZabbixError:
+                    pass
+
+        item_rows = []
+        has_err = False
+        has_data = False
+        latest_clock = 0
+        for it in h_items:
+            st = str(it.get("state", "0"))
+            err = str(it.get("error") or "").strip()
+            clk = int(it.get("lastclock") or 0)
+            val = str(it.get("lastvalue") or "")
+            if clk > latest_clock:
+                latest_clock = clk
+            if st != "0" or err:
+                has_err = True
+                ist = "unsupported"
+            elif clk > 0 and val.strip():
+                has_data = True
+                ist = "ok"
+            else:
+                ist = "pending"
+            preview = val.strip()
+            if len(preview) > 400:
+                preview = preview[:400] + "…"
+            item_rows.append({
+                "key": it.get("key_"),
+                "name": it.get("name"),
+                "state": ist,
+                "error": err,
+                "preview": preview,
+                "last_ts": datetime.fromtimestamp(clk, tz=config.CN_TZ).isoformat(timespec="seconds") if clk > 0 else "",
+            })
+        if has_err:
+            health = "error"
+            err_n += 1
+        elif has_data:
+            health = "ok"
+            ok_n += 1
+        else:
+            health = "pending"
+            pend_n += 1
+        rows.append({
+            "hostid": h["hostid"],
+            "name": h["name"],
+            "ip": h["ip"],
+            "proxy_name": h.get("proxy_name") or "",
+            "agent_mode": h.get("agent_mode") or "unknown",
+            "sr_templates": h.get("sr_templates") or [],
+            "health": health,
+            "last_ts": datetime.fromtimestamp(latest_clock, tz=config.CN_TZ).isoformat(timespec="seconds") if latest_clock > 0 else "",
+            "items": item_rows,
+        })
+    if auto_switched:
+        invalidate_overview_cache()
+        store.add_audit(
+            "system",
+            "自动切换原生模板",
+            f"{len(auto_switched)} 台主机",
+            "检测到未安装采集脚本，已自动切回原生模板：" + ", ".join(x["name"] for x in auto_switched[:10]),
+            "",
+        )
+    order = {"error": 0, "pending": 1, "ok": 2}
+    rows.sort(key=lambda r: (order.get(r["health"], 9), r["name"]))
+    return {
+        "summary": {"hosts_total": len(rows), "ok": ok_n, "pending": pend_n, "error": err_n},
+        "hosts": rows,
+        "auto_switched": auto_switched,
+    }

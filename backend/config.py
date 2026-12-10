@@ -22,7 +22,7 @@ def _load_app_version() -> str:
                     return ver
         except OSError:
             continue
-    return "1.0.0"
+    return "1.1.0"
 
 
 APP_VERSION = _load_app_version()
@@ -31,7 +31,8 @@ APP_VERSION = _load_app_version()
 ZABBIX_URL = os.getenv("ZABBIX_URL", "http://localhost/zabbix/api_jsonrpc.php")
 ZABBIX_USER = os.getenv("ZABBIX_USER", "Admin")
 ZABBIX_PASSWORD = os.getenv("ZABBIX_PASSWORD", "zabbix")
-ZABBIX_FRONTEND = os.getenv("ZABBIX_FRONTEND", "http://localhost/zabbix")
+_DEFAULT_ZBX_FRONTEND = ZABBIX_URL.rsplit("/api_jsonrpc.php", 1)[0].rstrip("/") or "http://localhost/zabbix"
+ZABBIX_FRONTEND = (os.getenv("ZABBIX_FRONTEND") or _DEFAULT_ZBX_FRONTEND).rstrip("/")
 ZBX_SENDER_BIN = os.getenv("ZBX_SENDER_BIN", "/usr/bin/zabbix_sender")
 ZBX_SERVER_ADDR = os.getenv("ZBX_SERVER_ADDR", "127.0.0.1")
 ZBX_SERVER_PORT = int(os.getenv("ZBX_SERVER_PORT", "10051"))
@@ -105,6 +106,7 @@ DEFAULT_SETTINGS = {
     "auto_refresh": "1",
     "refresh_interval": "30",
     "scan_mode": "gentle",          # standard | gentle
+    "collect_mode": "hybrid",       # hybrid(自动混合) | radar(仅Service Radar) | zabbix(仅Zabbix模板零发包)
     "scan_concurrency": "48",       # 单机并发连接数
     "agent_enrich": "0",            # 可选增强：1=读取 biz.ports.info 补进程/包版本；默认纯扫描
     "zabbix_port_items": "0",       # 兼容旧告警：1=继续创建/回写端口 trapper 项；默认 0 仅用 Zabbix 主机清单
