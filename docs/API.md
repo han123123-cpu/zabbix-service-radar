@@ -2,7 +2,7 @@
 
 本文档面向外部系统集成（漏洞匹配引擎、CMDB、自动化运维平台），涵盖鉴权规范、核心资产导出接口与全量 REST 端点。
 
-- **当前版本**：`v1.0.0`
+- **当前版本**：`v1.1.0`
 - **交互式在线文档**：`http://<服务地址>:8080/docs`（Swagger UI） · `http://<服务地址>:8080/openapi.json`（OpenAPI 3.x）
 - **统一时区**：所有接口时间字段均为 **中国标准时间 ISO-8601（`+08:00`）**，例如 `2026-12-08T11:30:00+08:00`。
 
@@ -48,6 +48,8 @@
 | `only_with_version` | `bool` | 否 | `false` | `true` 时仅返回提取到真实版本号的服务（自动剔除「仅本机监听 / 外部不可达 / TLS 套件名 / SNMP 系统描述」等非版本文案，**推荐漏洞匹配开启**） |
 | `state` | `string` | 否 | `open` | `open` 仅返回当前开放端口；`all` 包含已失联端口 |
 | `groupids` | `string` | 否 | 空 | 逗号分隔的 Zabbix 主机组 ID（如 `4,42`），空表示全部纳管范围 |
+| `discovery` | `string` | 否 | `all` | 按采集来源筛选：`all`（全部）/ `agent_proc`（Agent 直采）/ `zabbix_active`（Zabbix 模板采集）/ `network`（网络探测） |
+| `proxy` | `string` | 否 | `all` | 按 Proxy 链路筛选：`all`（全部）/ `direct`（仅 Zabbix Server 直连）/ 指定 Proxy ID 或名称 |
 | `updated_since` | `string` | 否 | 空 | ISO-8601 时间戳（同时兼容 `+08:00` 与 `Z`），仅返回 `last_checked >= updated_since` 的记录；URL 中 `+` 号需编码为 `%2B` |
 | `limit` | `int` | 否 | `1000` | 单页条数，范围 `1..5000` |
 | `offset` | `int` | 否 | `0` | 分页偏移量（`>= 0`），按 `(ip, hostid, proto, port)` 稳定排序 |
@@ -73,6 +75,8 @@
 | `hostid` | `string` | Zabbix 主机 ID |
 | `host_name` | `string` | 主机显示名 |
 | `ip` | `string` | 主机 IP |
+| `discovery` | `string` | 最近一次采集来源：`agent_proc` / `zabbix_active` / `network`（或为空） |
+| `proxy_name` | `string` | 所属 Zabbix Proxy 名称（Server 直连主机为空串） |
 | `groups` | `array<{groupid, name}>` | 所属 Zabbix 主机组 |
 | `os` | `object` | 宿主机内核与发行版信息（详见下表） |
 | `proto` | `string` | 传输层协议：`tcp` / `udp` |
@@ -113,7 +117,7 @@
 | `codename` | `string` | 发行版代号（如 `jammy`、`noble`） |
 | `os_release` | `object<string,string>` | `/etc/os-release` 完整键值字典 |
 | `os_release_raw` | `string` | `/etc/os-release` 原始全文 |
-| `source` | `string` | 采集来源：`agent`（被动 Agent 直采）或 `zabbix_api`（Zabbix API 兜底） |
+| `source` | `string` | 采集来源：`agent`（被动 Agent 直采）、`zabbix_active`（Zabbix 原生或单文件增强模板上报）或 `zabbix_api`（Zabbix API 兜底） |
 | `collected_at` | `string` | 采集时间（`+08:00`） |
 
 #### 真实返回示例
@@ -130,6 +134,8 @@
       "hostid": "10700",
       "host_name": "web-prod-01",
       "ip": "203.0.113.10",
+      "discovery": "agent_proc",
+      "proxy_name": "",
       "groups": [{"groupid": "42", "name": "AgentGroup"}],
       "os": {
         "uname": "Linux ubuntu-1 5.15.0-177-generic #187-Ubuntu SMP Sat Apr 11 22:54:33 UTC 2026 x86_64",
@@ -227,7 +233,7 @@ def fetch_all_inventory(updated_since: str = "", only_with_version: bool = True)
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/health` | 公开 | 服务存活探针（供负载均衡 / K8s 健康检查） |
 | `GET` | `/api/auth/check` | 需要 | 校验令牌有效性，返回当前操作人 `actor` |
-| `GET` | `/api/diagnostics` | 需要 | 系统综合诊断（Zabbix 连通性与版本、数据库状态、主机规模） |
+| `GET` | `/api/diagnostics` | 需要 | 系统综合诊断（Zabbix 连通性与版本、数据库状态、主机/分组/Proxy 规模与内置采集模板导入数） |
 | `GET` | `/api/scheduler/status` | 需要 | 后台定时扫描调度器状态（线程数、运行中主机、最近心跳） |
 
 ### 2. 业务看板与服务检索
@@ -239,9 +245,9 @@ def fetch_all_inventory(updated_since: str = "", only_with_version: bool = True)
 | `GET` | `/api/groups/{groupid}/hosts` | `q`, `status` | 指定主机组下的主机列表、端口统计与组策略 |
 | `GET` | `/api/hosts/{hostid}/services` | — | 单机全部服务卡片、附属端口归类、Agent 状态与主机策略 |
 | `GET` | `/api/hosts/{hostid}/history/{proto}/{port}` | — | 单端口历史延迟曲线与状态时间线样本 |
-| `GET` | `/api/services/search` | `q`, `groupids`, `proto`, `status` | 跨主机组全文检索服务（前端检索页使用，最多返回 2000 条） |
+| `GET` | `/api/services/search` | `q`, `groupids`, `proto`, `status`, `discovery`, `proxy` | 跨主机组全文检索服务，支持按采集来源与 Proxy 链路筛选（前端检索页使用，最多返回 2000 条） |
 | `GET` | `/api/services/types` | — | 已发现的去重服务类型清单 |
-| `GET` | `/api/inventory/services` | `groupids`, `state`, `only_with_version`, `updated_since`, `limit`, `offset` | **漏洞匹配 / CMDB 标准化资产导出（含 `uname -a`、`/etc/os-release`、CPE 2.3）** |
+| `GET` | `/api/inventory/services` | `groupids`, `state`, `only_with_version`, `discovery`, `proxy`, `updated_since`, `limit`, `offset` | **漏洞匹配 / CMDB 标准化资产导出（含 `uname -a`、`/etc/os-release`、CPE 2.3、`discovery` 与 `proxy_name`）** |
 
 ### 3. 主动扫描与服务维护
 
@@ -277,11 +283,22 @@ def fetch_all_inventory(updated_since: str = "", only_with_version: bool = True)
 
 | 方法 | 路径 | 关键参数 / 请求体 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` / `PUT` | `/api/settings` | `scan_mode`, `scan_concurrency`, `interval`, `auto_scan`, `auto_enroll`, `port_spec` 等 | 读取 / 修改全局探测与调度策略 |
-| `GET` / `PUT` | `/api/groups/{groupid}/config` | 端口、周期、协议等覆盖项 | 读取 / 修改主机组级探测策略 |
-| `GET` / `PUT` | `/api/hosts/{hostid}/config` | 端口、周期、IP、开关等 | 读取 / 修改单机级探测策略 |
+| `GET` / `PUT` | `/api/settings` | `collect_mode`, `scan_mode`, `scan_concurrency`, `interval`, `auto_scan`, `auto_enroll`, `port_spec` 等 | 读取 / 修改全局探测、采集策略（`hybrid`/`radar`/`zabbix`）与调度设置 |
+| `GET` / `PUT` | `/api/groups/{groupid}/config` | `collect_mode`、端口、周期、协议等覆盖项 | 读取 / 修改主机组级探测与采集策略（传空串恢复继承全局） |
+| `GET` / `PUT` | `/api/hosts/{hostid}/config` | `collect_mode`、端口、周期、IP、开关等 | 读取 / 修改单机级探测与采集策略（传空串恢复继承上层） |
 | `GET` | `/api/system/ports` | — | 查看默认精选 46 端口与系统端口定义 |
 | `GET` | `/api/audit` | `limit`, `offset`, `q`, `category`, `days` | 分页检索全流程操作审计日志 |
 | `GET` | `/api/scan/logs` | `limit` | 获取最近扫描任务执行流水 |
 | `POST` | `/api/order` | `{"hostid":"10084","items":[{"proto":"tcp","port":80}]}` | 保存单机服务卡片自定义排序 |
 | `GET` / `PUT` | `/api/layout/{scope}` | 布局 JSON | 读取 / 保存界面布局偏好 |
+
+### 6. Zabbix 采集模板管理与离线脚本下载
+
+| 方法 | 路径 | 关键参数 / 请求体 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/zabbix/templates` | — | 查询 4 份内置采集模板（原生被动/主动、源码增强被动/主动）导入状态、关联主机数，以及主机 Proxy 与主/被动分布 |
+| `POST` | `/api/zabbix/templates/import` | `{"keys":["native_passive","native_active"],"history":"7d"}` | 一键安全导入或原地更新内置 Zabbix 模板（自动适配 6.0 / 6.2+ / 7.0，绝不删除已有配置；`history` 支持 `1d`/`7d`/`30d`/`90d`） |
+| `POST` | `/api/zabbix/templates/link` | `{"hostids":["10084"],"action":"link","auto_match":true,"tier":"auto"}` 或指定 `key` | 批量安全叠加挂接（`host.massadd`，绝不覆盖原模板）或解绑（`host.massremove`）；`auto_match=true` 且 `tier="auto"` 时自动按主/被动匹配，优先挂接增强模板，目标主机无采集脚本时自动切到原生模板 |
+| `GET` | `/api/zabbix/templates/health` | — | 巡检已关联内置模板主机的上报健康度（已上报 / 等待首次上报 / 不支持及精确 Zabbix 报错） |
+| `GET` | `/api/zabbix/templates/{key}/download` | `history`（`1d`/`7d`/`30d`/`90d`，默认 `1d`） | 下载动态替换历史保留时长的内置模板 YAML（供 Zabbix 只读账号环境手工导入） |
+| `GET` | `/api/agent/installer/linux` | `interval`（`1..1440` 分钟，默认 `15`） | 下载单文件离线客户机采集安装脚本 `install-linux.sh`（零改 `/etc/zabbix/`、零重启任何服务，支持 `--uninstall` 无痕卸载） |
