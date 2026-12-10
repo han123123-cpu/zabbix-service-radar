@@ -345,7 +345,7 @@ cmd_update() {
 
 示例:
   service-radar update                                  # 自动按 UPDATE_URL 或 GitHub 仓库一键热更新
-  service-radar update /tmp/service-radar-app-v1.0.0.tar.gz   # 使用离线 160KB 纯代码补丁包更新（跨架构通用）
+  service-radar update /tmp/service-radar-app-v1.1.0.tar.gz   # 使用离线 ~200KB 纯代码补丁包更新（跨架构通用）
   service-radar update https://内网地址/service-radar-app.tar.gz # 从内网 HTTP 服务器拉取补丁包
   service-radar update --ref=main                       # 指定 Git 分支或 Tag
 
@@ -415,8 +415,8 @@ EOF
       if [ -z "${update_token}" ] && [ -z "${update_url}" ] && [ -z "${source_arg}" ]; then
         echo "提示：若 GitHub 仓库为私有仓库（返回 404），请任选以下一种方式：" >&2
         echo "  1) 在 ${CONF_FILE} 中配置 UPDATE_TOKEN=<GitHub只读令牌> 后重试 service-radar update" >&2
-        echo "  2) 在 ${CONF_FILE} 中配置 UPDATE_URL=http://<内网地址>/service-radar-app-v1.0.0.tar.gz" >&2
-        echo "  3) 直接使用离线补丁包：service-radar update /tmp/service-radar-app-v1.0.0.tar.gz" >&2
+        echo "  2) 在 ${CONF_FILE} 中配置 UPDATE_URL=http://<内网地址>/service-radar-app-v1.1.0.tar.gz" >&2
+        echo "  3) 直接使用离线补丁包：service-radar update /tmp/service-radar-app-v1.1.0.tar.gz" >&2
       fi
       exit 1
     fi
@@ -449,6 +449,18 @@ EOF
   mkdir -p "${tmp_dir}/new_app"
   cp -a "${src_app}/backend" "${tmp_dir}/new_app/backend"
   cp -a "${src_app}/frontend" "${tmp_dir}/new_app/frontend"
+  if [ -d "${src_root}/config/zabbix" ]; then
+    mkdir -p "${tmp_dir}/new_app/config"
+    cp -a "${src_root}/config/zabbix" "${tmp_dir}/new_app/config/zabbix"
+  elif [ -d "${src_app}/config/zabbix" ]; then
+    mkdir -p "${tmp_dir}/new_app/config"
+    cp -a "${src_app}/config/zabbix" "${tmp_dir}/new_app/config/zabbix"
+  fi
+  if [ -d "${src_root}/agent" ]; then
+    cp -a "${src_root}/agent" "${tmp_dir}/new_app/agent"
+  elif [ -d "${src_app}/agent" ]; then
+    cp -a "${src_app}/agent" "${tmp_dir}/new_app/agent"
+  fi
   find "${tmp_dir}/new_app" -type d -name "__pycache__" -prune -exec rm -rf {} +
   find "${tmp_dir}/new_app" -type f -name "*.pyc" -delete
 

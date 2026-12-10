@@ -8,7 +8,7 @@
 #   bash deploy/build_bundle.sh --arch=aarch64        # 仅构建 linux-aarch64（亦支持 --arch=arm64）
 #   bash deploy/build_bundle.sh --arch=app            # 仅构建 ~200KB 跨架构纯代码热更新补丁包
 #   bash deploy/build_bundle.sh --arch=all            # 同时构建 x86_64 + aarch64 + app 补丁包
-#   bash deploy/build_bundle.sh --version=1.0.0 --arch=all
+#   bash deploy/build_bundle.sh --version=1.1.0 --arch=all
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -152,6 +152,10 @@ build_one() {
   mkdir -p "${stage_dir}/app" "${stage_dir}/bin" "${stage_dir}/conf" "${stage_dir}/data" "${stage_dir}/logs" "${stage_dir}/backups"
   cp -a "${ROOT_DIR}/backend" "${stage_dir}/app/backend"
   cp -a "${ROOT_DIR}/frontend" "${stage_dir}/app/frontend"
+  mkdir -p "${stage_dir}/app/config" "${stage_dir}/app/agent"
+  [ -d "${ROOT_DIR}/config/zabbix" ] && cp -a "${ROOT_DIR}/config/zabbix" "${stage_dir}/app/config/zabbix"
+  [ -f "${ROOT_DIR}/agent/install-linux.sh" ] && cp -a "${ROOT_DIR}/agent/install-linux.sh" "${stage_dir}/app/agent/install-linux.sh"
+  [ -f "${ROOT_DIR}/agent/zabbix_port_info.py" ] && cp -a "${ROOT_DIR}/agent/zabbix_port_info.py" "${stage_dir}/app/agent/zabbix_port_info.py"
   find "${stage_dir}/app" -type d -name "__pycache__" -prune -exec rm -rf {} +
   find "${stage_dir}/app" -type f -name "*.pyc" -delete
 
@@ -222,6 +226,10 @@ build_app_patch() {
   echo "============================================================"
   cp -a "${ROOT_DIR}/backend" "${stage_dir}/backend"
   cp -a "${ROOT_DIR}/frontend" "${stage_dir}/frontend"
+  [ -d "${ROOT_DIR}/config/zabbix" ] && cp -a "${ROOT_DIR}/config/zabbix" "${stage_dir}/config/zabbix"
+  mkdir -p "${stage_dir}/agent"
+  [ -f "${ROOT_DIR}/agent/install-linux.sh" ] && cp -a "${ROOT_DIR}/agent/install-linux.sh" "${stage_dir}/agent/install-linux.sh"
+  [ -f "${ROOT_DIR}/agent/zabbix_port_info.py" ] && cp -a "${ROOT_DIR}/agent/zabbix_port_info.py" "${stage_dir}/agent/zabbix_port_info.py"
   find "${stage_dir}" -type d -name "__pycache__" -prune -exec rm -rf {} +
   find "${stage_dir}" -type f -name "*.pyc" -delete
 
